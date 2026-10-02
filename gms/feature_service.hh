@@ -212,6 +212,13 @@ public:
     // Restore persists tablet transitions and a topology request that older nodes fail to parse.
     gms::feature tablet_aware_restore { *this, "TABLET_AWARE_RESTORE"sv };
     gms::feature local_fulltext_index { *this, "LOCAL_FULLTEXT_INDEX"sv };
+    // Gates what the coordinator relies on in the replies of replicas:
+    // - the frontier of each reply, query::read_frontier, which states how far
+    //   the replica read. Older replicas do not send it;
+    // - query::digest_algorithm::xxHash_v2. Digests are
+    //   only comparable between replicas which use the same algorithm, so the
+    //   whole cluster must support it.
+    gms::feature read_frontiers { *this, "READ_FRONTIERS"sv };
 
     // Features created at run time rather than declared above: one per cluster config
     // option, from the registry at construction, plus any a test adds. Node-based, so a
