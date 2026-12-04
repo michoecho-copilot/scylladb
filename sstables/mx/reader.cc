@@ -563,6 +563,16 @@ public:
                 sstlog.trace("mp_row_consumer_m {}: on_end_of_stream(), emitting last tombstone: {}", fmt::ptr(this), rt);
                 _reader->push_mutation_fragment(mutation_fragment_v2(*_schema, permit(), std::move(rt)));
             }
+            if (_fwd) {
+                // The data range ended inside a range tombstone, so the
+                // partition goes on past it. The tombstone was closed at the
+                // end of the current clustering range only. The reader may
+                // be forwarded to a later range that is under the tombstone
+                // too, and only the filter knows that it is open, so the
+                // state of the partition is kept.
+                _reader->_end_of_stream = true;
+                return;
+            }
         }
         if (!_reader->_partition_finished) {
             consume_partition_end();

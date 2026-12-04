@@ -181,6 +181,58 @@ SEASTAR_TEST_CASE(test_sstable_conforms_to_mutation_source_mu_large) {
 // This SCYLLA_ASSERT makes sure we don't miss writable vertions
 static_assert(writable_sstable_versions.size() == 6);
 
+// A forwarding read returns a range tombstone in every clustering range that
+// it is forwarded to under the tombstone, also when an index block of the
+// sstable starts between the tombstone's two bounds.
+//
+// The row cache reads like this: with a slice, and forwarded to each part of
+// the slice that it does not hold.
+static future<> test_forwarding_under_range_tombstone_open_across_index_blocks(sstable_version_types version) {
+    return sstables::test_env::do_with_async([version] (sstables::test_env& env) {
+        simple_schema ss;
+        auto s = ss.schema();
+
+        // The bounds are 10 and 20 for the sake of the trie index. It splits
+        // the keys between two index blocks at a short key prefix, not at an
+        // exact key, and only a read before the split reaches the bug. Keys
+        // 14 to 16 are before it. With bounds 0 and 4, keys 1 to 3 are after it.
+        mutation m(s, ss.make_pkey());
+        ss.delete_range(m, ss.make_ckey_range(10, 20));
+
+        // One index block per fragment, so that a block starts between the
+        // two bounds of the tombstone.
+        sstable_writer_config cfg = env.manager().configure_writer();
+        cfg.promoted_index_block_size = 1;
+        cfg.parquet_page_set_size = 1;
+        cfg.parquet_min_page_size = 1;
+        cfg.parquet_row_group_size = 1;
+        tmpdir dir;
+        auto source = make_sstable_mutation_source(env, s, dir.path().string(), {m}, cfg, version);
+
+        const auto pr = dht::partition_range::make_singular(m.decorated_key());
+        const auto slice = partition_slice_builder(*s).with_range(ss.make_ckey_range(14, 16)).build();
+        // [14, 15) and [15, 16].
+        const std::vector<position_range> fwd_ranges = {
+            position_range(position_in_partition::before_key(ss.make_ckey(14)), position_in_partition::before_key(ss.make_ckey(15))),
+            position_range(position_in_partition::before_key(ss.make_ckey(15)), position_in_partition::after_key(*s, ss.make_ckey(16))),
+        };
+        auto rd = source.make_mutation_reader(s, env.make_reader_permit(), pr, slice, nullptr, streamed_mutation::forwarding::yes);
+        assert_that(forwardable_reader_to_mutation(std::move(rd), fwd_ranges)).is_equal_to(m, slice.row_ranges(*s, m.key()));
+    });
+}
+
+SEASTAR_TEST_CASE(test_forwarding_under_range_tombstone_open_across_index_blocks_me) {
+    return test_forwarding_under_range_tombstone_open_across_index_blocks(sstable_version_types::me);
+}
+
+SEASTAR_TEST_CASE(test_forwarding_under_range_tombstone_open_across_index_blocks_mt) {
+    return test_forwarding_under_range_tombstone_open_across_index_blocks(sstable_version_types::mt);
+}
+
+SEASTAR_TEST_CASE(test_forwarding_under_range_tombstone_open_across_index_blocks_aa) {
+    return test_forwarding_under_range_tombstone_open_across_index_blocks(sstable_version_types::aa);
+}
+
 // `keys` may contain repetitions.
 // The generated position ranges are non-empty. The start of each range in the vector is greater than the end of the previous range.
 //
