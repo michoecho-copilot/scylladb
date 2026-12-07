@@ -181,6 +181,39 @@ SEASTAR_TEST_CASE(test_sstable_conforms_to_mutation_source_mu_large) {
 // This SCYLLA_ASSERT makes sure we don't miss writable vertions
 static_assert(writable_sstable_versions.size() == 6);
 
+// A forwarding read returns a range tombstone in the first clustering range
+// that it is forwarded to, also when an index block of the sstable starts
+// between the tombstone's two bounds.
+//
+// The row cache reads like this: with a slice, and forwarded to each part of
+// the slice that it does not hold.
+SEASTAR_TEST_CASE(test_forwarding_under_range_tombstone_open_across_index_blocks_me) {
+    return sstables::test_env::do_with_async([] (sstables::test_env& env) {
+        // Without static columns, the reader skips to the start of the slice
+        // before it is forwarded. With them, it reads the static row first.
+        simple_schema ss(simple_schema::with_static::no);
+        auto s = ss.schema();
+
+        mutation m(s, ss.make_pkey());
+        ss.delete_range(m, ss.make_ckey_range(1, 3));
+
+        // One index block per fragment, so that a block starts between the
+        // two bounds of the tombstone.
+        sstable_writer_config cfg = env.manager().configure_writer();
+        cfg.promoted_index_block_size = 1;
+        tmpdir dir;
+        auto source = make_sstable_mutation_source(env, s, dir.path().string(), {m}, cfg, sstable_version_types::me);
+
+        const auto pr = dht::partition_range::make_singular(m.decorated_key());
+        const auto slice = partition_slice_builder(*s).with_range(ss.make_ckey_range(2, 2)).build();
+        const std::vector<position_range> fwd_ranges = {
+            position_range(position_in_partition::before_key(ss.make_ckey(2)), position_in_partition::after_key(*s, ss.make_ckey(2))),
+        };
+        auto rd = source.make_mutation_reader(s, env.make_reader_permit(), pr, slice, nullptr, streamed_mutation::forwarding::yes);
+        assert_that(forwardable_reader_to_mutation(std::move(rd), fwd_ranges)).is_equal_to(m, slice.row_ranges(*s, m.key()));
+    });
+}
+
 // `keys` may contain repetitions.
 // The generated position ranges are non-empty. The start of each range in the vector is greater than the end of the previous range.
 //
