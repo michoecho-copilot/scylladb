@@ -31,9 +31,12 @@
 //   the digest, and the digest check of whole-file streams.
 // - Golden sstables, written by an earlier build, read and compared with
 //   content that the test builds.
+// - A Data file with Parquet modular encryption: written, opened, read,
+//   and validated with its key, and refused without it.
 
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <map>
 
 #include <seastar/testing/on_internal_error.hh>
@@ -49,8 +52,10 @@
 #include "readers/from_mutations.hh"
 #include "readers/reversing.hh"
 #include "schema/schema_builder.hh"
+#include "sstables/checksum_utils.hh"
 #include "sstables/file_writer.hh"
 #include "sstables/metadata_collector.hh"
+#include "sstables/parquet/encryption.hh"
 #include "sstables/parquet/file_summary.hh"
 #include "sstables/parquet/file_verifier.hh"
 #include "sstables/parquet/mapping_reader.hh"
@@ -1883,6 +1888,81 @@ SEASTAR_THREAD_TEST_CASE(test_verifier_charges_permit) {
         BOOST_REQUIRE(charged);
         BOOST_REQUIRE_GE(*charged, ssize_t(parquet::row_group_index_decode_memory(summary, 0) + summary.row_groups() * 32));
         BOOST_REQUIRE_EQUAL(permit.consumed_resources().memory, baseline);
+    }).get();
+}
+
+// An sstable with a Parquet Data file that the codec encrypts with modular
+// encryption. Scylla.db describes the Data file as it is on disk. The
+// sstable opens, reads, and validates only with the key. Reverse reads and
+// skips go through the same decoders, which parquet_reader_test.cc covers.
+SEASTAR_THREAD_TEST_CASE(test_encrypted_data_file) {
+    test_env::do_with_async([] (test_env& env) {
+        auto s = late_column_table();
+        const auto muts = late_column_mutations(s);
+        const parquet::file_encryption encryption{
+            .key = parquet::data_key::generate(32),
+            .key_metadata = to_bytes("key metadata"),
+        };
+        auto sst = env.make_sstable(s, mu_parquet);
+        sst->set_parquet_encryption(encryption);
+        auto cfg = env.manager().configure_writer("test");
+        small_pages(cfg);
+        sst->write_components(make_mutation_reader_from_mutations(s, env.make_reader_permit(), muts), muts.size(), s, cfg, encoding_stats{}).get();
+        sst->load(s->get_sharder()).get();
+        const auto& summary = sst->get_parquet_file_summary();
+        BOOST_REQUIRE(summary.cipher());
+        BOOST_REQUIRE_GT(summary.row_groups(), 2);
+        BOOST_REQUIRE_LT(summary.region_start(summary.row_groups()), summary.footer_offset());
+
+        // Scylla.db describes the bytes on disk.
+        std::ifstream in(sstables::test(sst).filename(component_type::Data).native(), std::ios::binary);
+        const std::string data((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        BOOST_REQUIRE_EQUAL(data.substr(0, 4), parquet::encrypted_magic);
+        BOOST_REQUIRE_EQUAL(data.substr(data.size() - 4), parquet::encrypted_magic);
+        BOOST_REQUIRE(data.find("key metadata") != std::string::npos);
+        const auto* entry = sst->get_scylla_metadata()->get_parquet_data_file();
+        BOOST_REQUIRE_EQUAL(entry->file_size, data.size());
+        BOOST_REQUIRE_EQUAL(entry->footer_size, data.size() - 8 - summary.footer_offset());
+        BOOST_REQUIRE_EQUAL(entry->footer_crc32, crc32_utils::checksum(data.data() + summary.footer_offset(), entry->footer_size));
+
+        // A fresh sstable object opens only with the key.
+        auto open = [&] (std::optional<parquet::file_encryption> e) {
+            auto again = env.make_sstable(s, sstring(sst->get_storage().prefix()), sst->generation(), sst->get_version());
+            if (e) {
+                again->set_parquet_encryption(std::move(*e));
+            }
+            again->load(s->get_sharder()).get();
+            return again;
+        };
+        BOOST_REQUIRE_THROW(open(std::nullopt), parquet::encryption_key_error);
+        BOOST_REQUIRE_THROW(open(parquet::file_encryption{.key = parquet::data_key::generate(32)}), malformed_sstable_exception);
+        // Opening ignores the key metadata.
+        auto opened = open(parquet::file_encryption{.key = encryption.key});
+        for (bool full_scan : {false, true}) {
+            auto rd = assert_that(full_scan
+                    ? opened->make_full_scan_reader(s, env.make_reader_permit())
+                    : opened->make_reader(s, env.make_reader_permit(), query::full_partition_range, s->full_slice()));
+            for (const auto& m : muts) {
+                rd.produces(m);
+            }
+            rd.produces_end_of_stream();
+        }
+        auto permit = env.make_reader_permit();
+        const auto res = validate_checksums_and_digests(opened, permit).get();
+        BOOST_REQUIRE(res.status == validate_checksums_status::valid);
+        BOOST_REQUIRE_EQUAL(count_problems(env, opened, true), 0);
+        BOOST_REQUIRE_EQUAL(validation_errors(env, opened), 0);
+
+        // A damaged page header fails the read and the validation.
+        const auto idx = parquet::decode_row_group_index(summary, 0, fragmented_temporary_buffer(data.data() + summary.row_group(0).offset_index_offset,
+                summary.row_group(0).offset_index_length)).get();
+        flip_byte(sst, idx.page_at(0, 0).offset + 20);
+        auto damaged = open(parquet::file_encryption{.key = encryption.key});
+        BOOST_REQUIRE(validate_checksums_and_digests(damaged, permit).get().status == validate_checksums_status::invalid);
+        BOOST_REQUIRE_GE(count_problems(env, damaged, false), 1);
+        auto rd = damaged->make_full_scan_reader(s, env.make_reader_permit());
+        auto close = deferred_close(rd);
+        BOOST_REQUIRE_THROW(while (rd().get()) {}, malformed_sstable_exception);
     }).get();
 }
 
