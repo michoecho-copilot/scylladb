@@ -129,6 +129,15 @@ struct sstable_writer_config {
     size_t promoted_index_block_size;
     size_t promoted_index_auto_scale_threshold;
     uint64_t max_sstable_size = std::numeric_limits<uint64_t>::max();
+    // Lets the writer end the sstable at the end of a partition, before it
+    // reaches max_sstable_size, when its Data file nears a limit of its
+    // format: a Parquet Data file with modular encryption that used three
+    // quarters of its row groups or of its encryptions (see
+    // sstables/parquet/writer.hh). Without it, the writer fails when it
+    // reaches the limit. Only a caller that continues in a new sstable sets
+    // it, as compaction does. sstable::write_components() stops at the end
+    // of the sstable, and would drop the rest of its input.
+    bool end_near_format_limits = false;
     // FIXME: incremental backups are deprecated; remove support for them in a future release (SCYLLADB-5498).
     bool backup = false;
     bool leave_unsealed = false;
