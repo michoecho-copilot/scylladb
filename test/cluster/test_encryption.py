@@ -766,3 +766,121 @@ async def test_parquet_data_file_outside_reader(manager: ScyllaClusterManager, w
             read_by_tool.update({r["pk"]: r["v"] for r in out})
         assert read_by_arrow == rows
         assert read_by_tool == rows
+
+
+def _parquet_dek_attribute(scylla_path: str, tool_args: list[str], data_file: str) -> bytes:
+    """The `scylla_parquet_dek` attribute of Scylla.db of the sstable of
+    `data_file`: version | flags | KEK ID (16 bytes) | key."""
+    out = json.loads(subprocess.check_output([scylla_path, "sstable", "dump-scylla-metadata", *tool_args, data_file]))
+    value = out["sstables"][data_file]["extension_attributes"]["scylla_parquet_dek"]
+    assert value.startswith("0x")
+    return bytes.fromhex(value[2:])
+
+
+async def _move_all_tablets(manager: ScyllaClusterManager, ks: str, table: str, src: ServerInfo, dst: ServerInfo):
+    """Moves every tablet of `ks.table` from `src` to `dst`."""
+    src_host = await manager.get_host_id(src.server_id)
+    dst_host = await manager.get_host_id(dst.server_id)
+    for tablet in await get_all_tablet_replicas(manager, src, ks, table):
+        assert tablet.replicas == [(src_host, 0)]
+        await manager.api.move_tablet(src.ip_addr, ks, table, src_host, 0, dst_host, 0, tablet.last_token)
+
+
+@pytest.mark.parametrize("receiver", ["encrypted", "unencrypted", "file"])
+async def test_parquet_file_streaming(manager: ScyllaClusterManager, workdir, receiver):
+    """Tablet migration moves the Parquet Data file of an encrypted table as
+    it is, and the node that receives it protects its key (section 7 of the
+    design of Parquet modular encryption).
+
+    Each node encrypts user tables with its own key (user_info_encryption).
+    - `encrypted`: the receiver wraps the data key of the file under its own
+      key in Scylla.db. The key material in the file stays the sender's.
+    - `unencrypted`: the receiver has no encryption configured, so it stores
+      the data key unwrapped, warns, and counts it in a metric. Moving the
+      tablet back wraps the key again under the sender's key.
+    - `file`: the table uses file-level encryption for the Data file, which
+      the receiver applies with its own key.
+    In every case the receiver reads the rows, and `scylla sstable` validates
+    the checksums of the received sstables."""
+    cipher, strength = "AES/CBC/PKCS5Padding", 128
+
+    def node_config(name: str, encrypted: bool) -> dict:
+        cfg = {"tablets_mode_for_new_keyspaces": "enabled"}
+        if encrypted:
+            cfg["user_info_encryption"] = {"enabled": True, "key_provider": "LocalFileSystemKeyProviderFactory",
+                                           "secret_key_file": os.path.join(workdir, f"{name}_key"),
+                                           "cipher_algorithm": cipher, "secret_key_strength": strength}
+        return cfg
+
+    # Every new user table gets Parquet sstables.
+    parquet_env = {"SCYLLA_TEST_SSTABLE_DATA_FORMAT_DEFAULT": "parquet"}
+
+    def kek_id(name: str) -> bytes:
+        return _scylla_kek(_local_scylla_key(os.path.join(workdir, f"{name}_key"), cipher, strength), b"scylla parquet kek id v1", 16)
+
+    async def received_data_files(server: ServerInfo) -> list[str]:
+        node_workdir = await manager.server_get_workdir(server.server_id)
+        return glob_live_sstable_files(os.path.join(node_workdir, "data", ks, "t-*", "*-Data.parquet"))
+
+    async def tool(server: ServerInfo) -> tuple[str, list[str]]:
+        node_workdir = await manager.server_get_workdir(server.server_id)
+        return await manager.server_get_exe(server.server_id), ["--scylla-yaml-file", os.path.join(node_workdir, "conf", "scylla.yaml")]
+
+    async def check_received(server: ServerInfo, wrapped_by: str | None) -> list[str]:
+        """Checks the received sstables of `server`. Their data key is
+        wrapped with the key of node `wrapped_by`, or unwrapped if None.
+        Returns their Data files."""
+        data_files = await received_data_files(server)
+        assert data_files
+        scylla_path, tool_args = await tool(server)
+        for data_file in data_files:
+            with open(data_file, "rb") as f:
+                data = f.read()
+            if receiver == "file":
+                assert data[-4:] not in (b"PARE", b"PAR1")
+            else:
+                assert data[-4:] == b"PARE"
+                assert data in sent
+                assert base64.b64decode(_key_material(data)["keyEncryptionKeyID"]) == kek_id("sender")
+                attr = _parquet_dek_attribute(scylla_path, tool_args, data_file)
+                assert attr[0] == 1
+                if wrapped_by:
+                    assert attr[1] == 0 and attr[2:18] == kek_id(wrapped_by)
+                else:
+                    assert attr[1] == 1 and attr[2:18] == bytes(16)
+            out = json.loads(subprocess.check_output([scylla_path, "sstable", "validate-checksums", *tool_args, data_file]))
+            assert out["sstables"][data_file] == {"has_checksums": True, "has_digest": True, "valid": True}
+        assert {r.pk: r.v for r in await cql.run_async(f"SELECT pk, v FROM {ks}.t")} == rows
+        return data_files
+
+    def unwrapped_keys(metrics) -> float:
+        return metrics.get("scylla_encryption_parquet_unwrapped_data_keys") or 0
+
+    sender = await manager.server_add(config=node_config("sender", True), cmdline=["--smp=1"], append_env=parquet_env)
+    await manager.disable_tablet_balancing()
+    cql = manager.get_cql()
+    rows = {pk: f"value {pk}" for pk in range(100)}
+    async with new_test_keyspace(manager, "WITH replication = {'class': 'NetworkTopologyStrategy', 'replication_factor': 1}") as ks:
+        scheme = "file" if receiver == "file" else "modular"
+        await cql.run_async(f"CREATE TABLE {ks}.t (pk int PRIMARY KEY, v text) WITH parquet_encryption = '{scheme}'")
+        stmt = cql.prepare(f"INSERT INTO {ks}.t (pk, v) VALUES (?, ?)")
+        await asyncio.gather(*[cql.run_async(stmt, [pk, v]) for pk, v in rows.items()])
+        await manager.api.keyspace_flush(sender.ip_addr, ks, "t")
+        sent = set()
+        for data_file in await received_data_files(sender):
+            with open(data_file, "rb") as f:
+                sent.add(f.read())
+
+        node = await manager.server_add(config=node_config("receiver", receiver != "unencrypted"), cmdline=["--smp=1"],
+                                        append_env=parquet_env)
+        log = await manager.server_open_log(node.server_id)
+        await _move_all_tablets(manager, ks, "t", sender, node)
+        data_files = await check_received(node, None if receiver == "unencrypted" else "receiver")
+
+        if receiver == "unencrypted":
+            assert unwrapped_keys(await manager.metrics.query(node.ip_addr)) == len(data_files)
+            assert len(await log.grep("The data key of the file is stored unwrapped")) == len(data_files)
+            # The sstables move on with their key.
+            await _move_all_tablets(manager, ks, "t", node, sender)
+            await check_received(sender, "sender")
+            assert unwrapped_keys(await manager.metrics.query(sender.ip_addr)) == 0

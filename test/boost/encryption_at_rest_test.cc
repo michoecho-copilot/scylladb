@@ -56,7 +56,9 @@
 #include "init.hh"
 #include "sstables/sstables.hh"
 #include "sstables/sstables_manager.hh"
+#include "sstables_loader_helpers.hh"
 #include "sstables/parquet/encryption.hh"
+#include "sstables/parquet/file_summary.hh"
 #include "sstables/parquet/mapping.hh"
 #include "schema/schema_builder.hh"
 #include "compaction/compaction_manager.hh"
@@ -1183,6 +1185,192 @@ SEASTAR_TEST_CASE(test_parquet_sstables_replicated_provider) {
         .extra_yaml = fmt::format("system_key_directory: {}", sysdir.string()),
         .kms_instance_id = "scylla:replicated",
     }, parquet_encryption_scheme::modular, parquet_encryption_scheme::file);
+}
+
+namespace {
+
+// Receives every sstable of table `from` on this shard into table `to`, as
+// tablet file streaming does: through stream sources and stream sinks.
+// Attaches the received sstables to `to`.
+void stream_sstables(replica::database& db, replica::table& from, replica::table& to) {
+    using namespace sstables;
+    auto snapshots = from.take_storage_snapshot(dht::token_range::make_open_ended_both_sides()).get();
+    auto permit = db.obtain_reader_permit(from, "test", db::no_timeout, {}).get();
+    for (auto& snapshot : snapshots) {
+        auto sources = create_stream_sources(snapshot, permit).get();
+        const auto gen = to.get_sstable_generation_generator()();
+        for (size_t i = 0; i < sources.size(); ++i) {
+            auto& source = sources[i];
+            auto desc = snapshot.sst->get_descriptor(source->type());
+            desc.generation = gen;
+            auto sink = create_stream_sink(to.schema(), to.get_sstables_manager(), to.get_table_storage(), sstable_state::normal, desc,
+                    sstable_stream_sink_cfg{.last_component = i + 1 == sources.size(), .leave_unsealed = true});
+            auto out = sink->output(file_open_options{}, file_output_stream_options{}).get();
+            auto in = source->input(file_input_stream_options{}).get();
+            seastar::copy(in, out).get();
+            in.close().get();
+            out.close().get();
+            sink->validate_integrity().get();
+            try {
+                sink->close().get();
+            } catch (...) {
+                sink->abort().get();
+                throw;
+            }
+        }
+        attach_downloaded_sstable(to, minimal_sst_info{gen, snapshot.sst->get_disk_version(), {}, *snapshot.sst->sstable_identifier()}, testlog).get();
+    }
+}
+
+// Restores every sstable of table `from` on this shard into table `to`, as
+// a restore from a backup to local disk does (filesystem_storage::clone_from()).
+void restore_sstables(replica::table& from, replica::table& to) {
+    const auto ssts = from.get_sstables();
+    const auto downloaded = download_sstables(to, std::vector<sstables::shared_sstable>(ssts->begin(), ssts->end()), {}, testlog).get();
+    for (const auto& info : downloaded[this_shard_id()]) {
+        attach_downloaded_sstable(to, info, testlog).get();
+    }
+}
+
+} // anonymous namespace
+
+// A Parquet Data file with modular encryption moves as it is (section 7 of
+// the design). Tablet file streaming strips the encryption attributes of
+// Scylla.db, except the key of the file, which it sends unwrapped:
+// - a receiver with encryption configured for the table wraps the key under
+//   its own key;
+// - a receiver without encryption stores the key unwrapped, and counts it;
+// - a file of the `file` scheme gets the receiver's file-level encryption.
+// A restore keeps Scylla.db and the key wrapped in it. Every received
+// sstable opens, reads, and validates.
+SEASTAR_TEST_CASE(test_parquet_sstables_move_as_they_are) {
+    namespace pk = encryption::parquet_keys;
+    tmpdir tmp;
+    const auto sender_key = tmp.path() / "sender_key";
+    const auto receiver_key = tmp.path() / "receiver_key";
+    auto ext = std::make_shared<db::extensions>();
+    auto cfg = seastar::make_shared<db::config>(ext);
+    cfg->data_file_directories({tmp.path().string()});
+    {
+        boost::program_options::options_description desc;
+        boost::program_options::options_description_easy_init init(&desc);
+        configurable::append_all(*cfg, init);
+    }
+    cql_test_config test_cfg(cfg);
+    test_cfg.test_sstable_data_format_default = "parquet";
+    co_await do_with_cql_env_thread([&] (cql_test_env& env) {
+        // The tables of one keyspace with vnodes have the same owner shard
+        // for every sstable, so each shard moves its own sstables.
+        env.execute_cql("CREATE KEYSPACE mv WITH replication = {'class': 'NetworkTopologyStrategy', 'replication_factor': 1}"
+                " AND tablets = {'enabled': false}").get();
+        auto create = [&] (std::string_view name, std::string_view with) {
+            env.execute_cql(fmt::format("CREATE TABLE mv.{} (pk int PRIMARY KEY, v text){}", name, with)).get();
+            env.db().invoke_on_all([name = sstring(name)] (replica::database& db) {
+                return db.find_column_family("mv", name).disable_auto_compaction();
+            }).get();
+        };
+        const auto sender = fmt::format(" WITH scylla_encryption_options = {{{}}}", local_key_options(sender_key));
+        const auto receiver = fmt::format(" WITH scylla_encryption_options = {{{}}}", local_key_options(receiver_key));
+        create("src", sender);
+        create("src_file", sender + " AND parquet_encryption = 'file'");
+        create("dst", receiver);
+        create("dst_plain", "");
+        create("dst_file", receiver);
+        create("dst_restore", sender);
+        for (const auto* table : {"src", "src_file"}) {
+            for (int pk = 0; pk < 100; ++pk) {
+                env.execute_cql(fmt::format("INSERT INTO mv.{} (pk, v) VALUES ({}, 'value {}')", table, pk, pk)).get();
+            }
+            env.db().invoke_on_all([table] (replica::database& db) {
+                return db.flush("mv", table);
+            }).get();
+        }
+
+        const auto unwrapped_metric = "encryption_parquet_unwrapped_data_keys";
+        const size_t received = env.db().map_reduce0([&] (replica::database& db) {
+            return seastar::async([&] {
+                auto& src = db.find_column_family("mv", "src");
+                const auto before = get_metrics_value(unwrapped_metric, seastar::metrics::impl::get_values())->ui();
+                stream_sstables(db, src, db.find_column_family("mv", "dst"));
+                stream_sstables(db, src, db.find_column_family("mv", "dst_plain"));
+                stream_sstables(db, db.find_column_family("mv", "src_file"), db.find_column_family("mv", "dst_file"));
+                restore_sstables(src, db.find_column_family("mv", "dst_restore"));
+                const auto count = src.get_sstables()->size();
+                const auto after = get_metrics_value(unwrapped_metric, seastar::metrics::impl::get_values())->ui();
+                BOOST_REQUIRE_EQUAL(after - before, count);
+                return count;
+            });
+        }, size_t(0), std::plus<size_t>()).get();
+        BOOST_REQUIRE_GT(received, 0);
+
+        std::vector<std::vector<bytes_opt>> rows;
+        for (int pk = 0; pk < 100; ++pk) {
+            rows.push_back({int32_type->decompose(pk), utf8_type->decompose(fmt::format("value {}", pk))});
+        }
+        for (const auto* table : {"dst", "dst_plain", "dst_file", "dst_restore"}) {
+            assert_that(env.execute_cql(fmt::format("SELECT pk, v FROM mv.{}", table)).get()).is_rows().with_rows_ignore_order(rows);
+        }
+
+        const pk::kek sender_kek(local_file_key(sender_key));
+        const pk::kek receiver_kek(local_file_key(receiver_key));
+        BOOST_REQUIRE_NE(sender_kek.id, receiver_kek.id);
+        env.db().invoke_on_all([&] (replica::database& db) -> future<> {
+            // The Data files of the sender, which the receivers keep as they are.
+            std::set<std::string> sent;
+            for (const auto& sst : *db.find_column_family("mv", "src").get_sstables()) {
+                sent.insert(read_whole_file(fs::path(fmt::to_string(sst->get_filename()))));
+            }
+            // Checks the received sstables of `table`, whose key of the
+            // Data file is wrapped with the KEK with `kek_id`, or unwrapped
+            // if it is empty.
+            auto check = [&] (std::string_view table, std::optional<bytes> kek_id) -> future<> {
+                for (const auto& sst : *db.find_column_family("mv", table).get_sstables()) {
+                    const auto data = read_whole_file(fs::path(fmt::to_string(sst->get_filename())));
+                    BOOST_REQUIRE(sent.contains(data));
+                    // The key material in the file stays the sender's.
+                    BOOST_REQUIRE_EQUAL(base64_decode(sstring(rjson::to_string_view(key_material(data)["keyEncryptionKeyID"]))), sender_kek.id);
+                    const auto* attrs = sst->get_scylla_metadata()->get_extension_attributes();
+                    BOOST_REQUIRE(attrs);
+                    const auto a = pk::dek_attribute::parse(attrs->map.at(sstables::disk_string<uint32_t>{to_bytes("scylla_parquet_dek")}).value);
+                    auto info = encryption_info(*sst);
+                    BOOST_REQUIRE_EQUAL(info["parquet_encryption"], "modular");
+                    if (kek_id) {
+                        BOOST_REQUIRE(!a.unwrapped);
+                        BOOST_REQUIRE_EQUAL(a.kek_id, *kek_id);
+                        BOOST_REQUIRE_EQUAL(info["parquet_data_key"], "wrapped");
+                        BOOST_REQUIRE_EQUAL(info["parquet_kek_id"], to_hex(*kek_id));
+                        // Every other component has file-level encryption.
+                        BOOST_REQUIRE(info["components"].find("Statistics") != sstring::npos);
+                        // The data key is not in Scylla.db unwrapped.
+                        const auto dek = sst->get_parquet_file_summary().cipher()->key().view();
+                        const auto scylla = read_whole_file(fs::path(fmt::to_string(sst->get_filename(sstables::component_type::Scylla))));
+                        BOOST_REQUIRE_EQUAL(scylla.find(std::string_view(reinterpret_cast<const char*>(dek.data()), dek.size())), std::string::npos);
+                    } else {
+                        BOOST_REQUIRE(a.unwrapped);
+                        BOOST_REQUIRE_EQUAL(info["parquet_data_key"], "unwrapped");
+                        BOOST_REQUIRE(!info.contains("components"));
+                        BOOST_REQUIRE(encryption::encryption_provider(*sst).empty());
+                    }
+                    const auto res = co_await sstables::validate_checksums_and_digests(sst, db.get_reader_concurrency_semaphore().make_tracking_only_permit(
+                            nullptr, "test", db::no_timeout, {}));
+                    BOOST_REQUIRE(res.status == sstables::validate_checksums_status::valid);
+                }
+            };
+            co_await check("dst", receiver_kek.id);
+            co_await check("dst_plain", std::nullopt);
+            co_await check("dst_restore", sender_kek.id);
+            // A file of the `file` scheme gets the receiver's file-level
+            // encryption.
+            for (const auto& sst : *db.find_column_family("mv", "dst_file").get_sstables()) {
+                const auto data = read_whole_file(fs::path(fmt::to_string(sst->get_filename())));
+                BOOST_REQUIRE_NE(data.substr(data.size() - 4), "PARE");
+                BOOST_REQUIRE_NE(data.substr(data.size() - 4), "PAR1");
+                auto info = encryption_info(*sst);
+                BOOST_REQUIRE_EQUAL(info["parquet_encryption"], "file");
+                BOOST_REQUIRE_EQUAL(info["secret_key_file"], receiver_key.string());
+            }
+        }).get();
+    }, test_cfg, {}, cql_test_init_configurables{ *ext });
 }
 
 namespace {
