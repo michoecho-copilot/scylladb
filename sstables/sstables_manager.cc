@@ -71,6 +71,20 @@ static uint64_t resolve_parquet_size(const db::cluster_config_manager* ccm, std:
     return uint64_t(std::max<int64_t>(kib, 0)) << 10;
 }
 
+// The scheme that the cluster config option `parquet_encryption` resolves to
+// in `ctx`. Without the cluster config manager, the option has its default.
+static parquet_encryption_scheme resolve_parquet_encryption(const db::cluster_config_manager* ccm,
+        const db::cluster_config_manager::lookup_context& ctx) {
+    const auto* opt = db::cluster_config_registry::find(db::cluster_config_registry::option_name::parquet_encryption);
+    if (!opt) {
+        on_internal_error(smlogger, "the cluster config option parquet_encryption is not registered");
+    }
+    const auto value = ccm ? ccm->resolve_text_config(*opt, ctx) : db::cluster_config_registry::to_text(*opt, std::nullopt);
+    // A stored value passed validation. A value written out of band gets the
+    // default.
+    return value == "file" ? parquet_encryption_scheme::file : parquet_encryption_scheme::modular;
+}
+
 const storage& atomic_deletion::get_storage(const std::vector<shared_sstable>& ssts) {
     auto& storage = ssts.front()->get_storage();
     for (const auto& sst : ssts | std::views::drop(1)) {
@@ -807,6 +821,9 @@ void sstables_manager::resolve_parquet_writer_tunables(const schema& s, sstable_
     resolve(cfg.parquet_page_set_size, name::parquet_page_set_size_in_kb);
     resolve(cfg.parquet_min_page_size, name::parquet_min_page_size_in_kb);
     resolve(cfg.parquet_dictionary_page_limit, name::parquet_dictionary_page_size_limit_in_kb);
+    if (!cfg.parquet_encryption) {
+        cfg.parquet_encryption = resolve_parquet_encryption(_cluster_config_manager, ctx);
+    }
 }
 
 uint64_t sstables_manager::parquet_max_streamed_row_group_size(const schema& s) const {

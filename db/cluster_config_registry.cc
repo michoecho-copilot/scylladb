@@ -70,6 +70,7 @@ config_value parse_compaction_controller(std::string_view value);
 config_value parse_object_storage_endpoints(std::string_view value);
 seastar::sstring canonicalize_object_storage_endpoints(std::string_view value);
 config_value parse_sstable_data_format(std::string_view value);
+config_value parse_parquet_encryption(std::string_view value);
 
 // The tablet repair scheduler reads auto_repair_enabled and auto_repair_threshold_in_seconds on demand.
 // When no scope stores an override it falls back to the deprecated yaml options
@@ -333,6 +334,19 @@ constexpr std::array registry_options = {
         .default_value = int64_t(2048),
         .valid_range = integer_range{.min = 0, .max = 1024 * 1024},
     },
+    // sstables_manager::resolve_parquet_writer_tunables() reads it for every new sstable with a
+    // Parquet Data file, and the encryption extension follows it.
+    option{
+        .name = option_name::parquet_encryption,
+        .description = "How encryption at rest encrypts the Data file of a new sstable of a table whose Data file is a Parquet file: "
+                "'modular' (Parquet modular encryption, which Parquet tools with access to the keys can read) "
+                "or 'file' (the file-level encryption of the other components). "
+                "It applies only to encrypted tables. It affects only sstables written after the change",
+        .scopes = table_oriented_scopes,
+        .default_value = std::string_view("modular"),
+        .custom_parser = parse_parquet_encryption,
+        .custom_expected_description = "'modular' or 'file'",
+    },
 };
 
 constexpr bool all_registry_options_are_single_domain() {
@@ -519,6 +533,13 @@ config_value parse_compaction_controller(std::string_view value) {
 config_value parse_sstable_data_format(std::string_view value) {
     if (value != "native" && value != "parquet") {
         throw marshal_exception("unknown sstable data format");
+    }
+    return value;
+}
+
+config_value parse_parquet_encryption(std::string_view value) {
+    if (value != "modular" && value != "file") {
+        throw marshal_exception("unknown Parquet encryption scheme");
     }
     return value;
 }

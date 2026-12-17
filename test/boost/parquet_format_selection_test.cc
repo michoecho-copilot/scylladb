@@ -11,8 +11,8 @@
 // resolution through the table, keyspace, and cluster scopes, the tables
 // that ignore it, the test-only default, and the paths that convert a
 // table: flush, compaction, and `upgradesstables`. Also tests of the
-// cluster config options of the tunables of the Parquet writer and of
-// `parquet_max_streamed_row_group_size_in_kb`.
+// cluster config options of the tunables of the Parquet writer, of
+// `parquet_max_streamed_row_group_size_in_kb`, and of `parquet_encryption`.
 
 #include <array>
 #include <set>
@@ -578,5 +578,56 @@ SEASTAR_TEST_CASE(test_parquet_max_streamed_row_group_size) {
         BOOST_REQUIRE(generations_on_disk(e, "tks", "t") != generations);
         BOOST_REQUIRE_EQUAL(streamed_row_groups(e), before);
         require_rows(e, "tks.t", 1000);
+    }, make_config());
+}
+
+namespace {
+
+// The scheme of encryption at rest of the Data file of a new Parquet sstable
+// of a table, as the sstables manager resolves it.
+sstables::parquet_encryption_scheme chosen_encryption(cql_test_env& e, std::string_view ks, std::string_view cf) {
+    auto& t = e.local_db().find_column_family(ks, cf);
+    auto cfg = t.get_sstables_manager().configure_writer("test");
+    t.get_sstables_manager().resolve_parquet_writer_tunables(*t.schema(), cfg);
+    return cfg.parquet_encryption.value();
+}
+
+}
+
+// The `parquet_encryption` option resolves through the table, its keyspace,
+// and the cluster, like the format, and a view follows its base table. It
+// accepts only its two values.
+SEASTAR_TEST_CASE(test_parquet_encryption_resolution) {
+    using enum sstables::parquet_encryption_scheme;
+    return do_with_cql_env_thread([] (cql_test_env& e) {
+        create_keyspace_and_table(e);
+        e.execute_cql("CREATE MATERIALIZED VIEW tks.mv AS SELECT pk, v FROM tks.t WHERE v IS NOT NULL AND pk IS NOT NULL PRIMARY KEY (v, pk)").get();
+        e.execute_cql("CREATE TABLE tks.other (pk int PRIMARY KEY, v int)").get();
+        BOOST_REQUIRE(chosen_encryption(e, "tks", "t") == modular);
+
+        alter(e, "ALTER CLUSTER WITH parquet_encryption = 'file'");
+        BOOST_REQUIRE(chosen_encryption(e, "tks", "t") == file);
+        alter(e, "ALTER KEYSPACE tks WITH parquet_encryption = 'modular'");
+        BOOST_REQUIRE(chosen_encryption(e, "tks", "other") == modular);
+        alter(e, "ALTER TABLE tks.t WITH parquet_encryption = 'file'");
+        BOOST_REQUIRE(chosen_encryption(e, "tks", "t") == file);
+        BOOST_REQUIRE(chosen_encryption(e, "tks", "mv") == file);
+        BOOST_REQUIRE(chosen_encryption(e, "tks", "other") == modular);
+
+        // A value that a writer config sets wins over the table's.
+        auto& t = e.local_db().find_column_family("tks", "t");
+        auto cfg = t.get_sstables_manager().configure_writer("test");
+        cfg.parquet_encryption = modular;
+        t.get_sstables_manager().resolve_parquet_writer_tunables(*t.schema(), cfg);
+        BOOST_REQUIRE(*cfg.parquet_encryption == modular);
+
+        BOOST_REQUIRE_EXCEPTION(e.execute_cql("ALTER TABLE tks.t WITH parquet_encryption = 'column'").get(), std::exception,
+                exception_predicate::message_contains("'modular' or 'file'"));
+
+        alter(e, "ALTER TABLE tks.t WITH parquet_encryption = NULL");
+        alter(e, "ALTER KEYSPACE tks WITH parquet_encryption = NULL");
+        BOOST_REQUIRE(chosen_encryption(e, "tks", "t") == file);
+        alter(e, "ALTER CLUSTER WITH parquet_encryption = NULL");
+        BOOST_REQUIRE(chosen_encryption(e, "tks", "t") == modular);
     }, make_config());
 }
