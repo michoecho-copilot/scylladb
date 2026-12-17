@@ -28,6 +28,27 @@
 // RowGroup.file_offset is the start of its first in-place chunk, and
 // RowGroup.total_compressed_size counts all its chunks, late ones included.
 //
+// An encrypted file (writer_config::encryption) has the same layout, with
+// modular encryption (encryption.hh):
+//
+// - The magic bytes are `PARE`.
+// - Each page header and each OffsetIndex is a GCM module, and each page
+//   body a CTR module. Offsets and sizes, in the OffsetIndexes and in the
+//   footer, count the modules as they are in the file. The CRC of a page
+//   covers its CTR module. `compressed_page_size` is the size of the CTR
+//   module, and `uncompressed_page_size` the size of the plaintext before
+//   compression.
+// - The footer is FileCryptoMetaData (AES_GCM_CTR_V1, aad_file_unique, and
+//   the key metadata if there is any), then FileMetaData as a GCM module.
+//   The footer length covers both.
+// - Every ColumnChunk has ColumnCryptoMetaData ENCRYPTION_WITH_FOOTER_KEY.
+// - The AAD of a module of a late chunk has the ordinal of the chunk's own
+//   row group.
+// - The writer keeps whole units, so the column ordinals in the AADs of a
+//   chunk are final when the chunk is written.
+// - Arrow decrypts the late chunks, which lie outside the regions of their
+//   row groups, because their offsets and sizes are exact.
+//
 // Units and file order. A unit is a top-level field of the schema: a child
 // of the root, with all the leaves under it. The file's schema holds some
 // of the units, and some of their leaves (see below). The file order is the
@@ -116,6 +137,7 @@
 #include "bytes_ostream.hh"
 #include "sstables/parquet/bit_util.hh"
 #include "sstables/parquet/compression.hh"
+#include "sstables/parquet/encryption.hh"
 #include "sstables/parquet/metadata.hh"
 #include "sstables/parquet/schema.hh"
 #include "utils/chunked_vector.hh"
@@ -141,6 +163,16 @@ public:
 // FIXME: such a row cannot be flushed or compacted into a Parquet sstable.
 // Fall back to the native format instead.
 class data_page_too_large : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
+/// Thrown when an encrypted file would exceed a limit of modular
+/// encryption, which stores ordinals in 16 bits: more than 32768 row
+/// groups, leaf columns in the file, or data pages in a column chunk. The
+/// file cannot be written.
+// FIXME: keep within the limits instead, see encryption.md.
+class encryption_limit_exceeded : public std::runtime_error {
 public:
     using std::runtime_error::runtime_error;
 };
@@ -195,6 +227,10 @@ struct writer_config {
     /// written, which modular encryption needs. The leaves without content
     /// cost one all-null late chunk per row group each.
     bool whole_units = false;
+    /// Encrypt the file with Parquet modular encryption (see the top of this
+    /// file and encryption.hh). The writer then keeps whole units, whatever
+    /// whole_units says.
+    std::optional<file_encryption> encryption;
 };
 
 /// The writer's link to the per-shard writer memory budget. The writer holds
@@ -337,6 +373,8 @@ class writer {
     // The dictionaries of the current chunks, with the indices of their pending pages.
     uint64_t _dictionary_memory = 0;
     writer_stats _stats;
+    // Set in an encrypted file.
+    std::optional<file_cipher> _cipher;
 
     friend class column_writer;
     template <typename Store, typename Dictionary> friend class value_column;
@@ -347,12 +385,18 @@ class writer {
     void after_entry(column_id c, column_writer& cw);
     template <typename Column, typename V>
     void append_value(column_id c, levels l, physical_type t, V v, uint64_t raw);
+    std::string_view file_magic() const noexcept;
     void write_magic();
+    const file_cipher* cipher() const noexcept { return _cipher ? &*_cipher : nullptr; }
+    // The module of a chunk of column `c`, in an encrypted file. Throws
+    // encryption_limit_exceeded if an ordinal is too large.
+    module_id module(module_type t, uint32_t row_group, column_id c, uint32_t page = 0) const;
+    footer_info write_encrypted_footer(const file_metadata& md, const row_group_source& source);
     void enter_file(uint32_t unit) noexcept;
     bool before_in_file(column_id a, column_id b) const noexcept;
     void cut_page_set();
     void end_row_group();
-    void write_late_chunk(column_writer& cw, uint64_t rows);
+    void write_late_chunk(column_writer& cw, uint32_t rg, uint64_t rows);
     void write(const bytes_ostream& b);
     void report_memory_usage() noexcept;
 public:
