@@ -281,7 +281,12 @@ future<> column_cursor::load_dictionary(uint32_t g, dictionary_page_bytes page) 
         _dictionary_memory = std::move(page.bytes.memory);
         co_return;
     }
-    const auto checked = co_await coroutine::try_future(check_dictionary_page(col, c, std::move(page.bytes.bytes), s.row_group(g).max_chunk_uncompressed_size));
+    std::optional<page_decryption> decryption;
+    if (s.cipher()) {
+        decryption.emplace(*s.cipher(), g);
+    }
+    const auto checked = co_await coroutine::try_future(check_dictionary_page(col, c, std::move(page.bytes.bytes), s.row_group(g).max_chunk_uncompressed_size,
+            decryption ? &*decryption : nullptr));
     std::optional<reader_permit::resource_units> memory;
     auto& permit = _reader._options.permit;
     if (permit) {
@@ -330,7 +335,12 @@ future<> column_cursor::load(uint64_t row) {
         co_await coroutine::try_future(load_dictionary(g, std::move(dictionary)));
     }
     const auto& rg = s.row_group(g);
-    auto checked = co_await coroutine::try_future(decoded_page::check(col, c, std::move(page), page_end - page_begin, rg.max_chunk_uncompressed_size, rg.max_chunk_values));
+    std::optional<page_decryption> decryption;
+    if (s.cipher()) {
+        decryption.emplace(*s.cipher(), g, j);
+    }
+    auto checked = co_await coroutine::try_future(decoded_page::check(col, c, std::move(page), page_end - page_begin, rg.max_chunk_uncompressed_size,
+            rg.max_chunk_values, decryption ? &*decryption : nullptr));
     std::optional<reader_permit::resource_units> memory;
     if (auto& permit = _reader._options.permit) {
         memory = co_await coroutine::try_future(permit->request_memory(checked.decode_memory()));

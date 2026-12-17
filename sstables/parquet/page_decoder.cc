@@ -10,7 +10,9 @@
 
 #include <algorithm>
 #include <array>
+#include <cstring>
 
+#include <seastar/core/byteorder.hh>
 #include <seastar/core/coroutine.hh>
 #include <seastar/core/on_internal_error.hh>
 #include <seastar/coroutine/maybe_yield.hh>
@@ -240,9 +242,12 @@ size_t row_group_index_decode_memory(const file_summary& s, uint32_t g) noexcept
     // appends the pages to a chunked_vector. While such a vector grows, it
     // holds at most three times its size, and at least 512 bytes. Then it
     // writes the compact form, and the index is copied out of it.
+    // In an encrypted file, the plaintext of one OffsetIndex at a time,
+    // which is smaller than the block.
+    const uint64_t plaintext = s.cipher() ? s.row_group(g).offset_index_length : 0;
     return leaves * sizeof(compact_chunk) + 3 * max_pages * (sizeof(compact_page) + sizeof(page_location)) + 2 * 512
             + compact + (compact / fragmented_temporary_buffer::default_fragment_size + 1) * sizeof(temporary_buffer<char>)
-            + row_group_index::memory_usage(leaves, max_pages);
+            + row_group_index::memory_usage(leaves, max_pages) + plaintext;
 }
 
 future<fragmented_temporary_buffer> decode_offset_index_block(const file_summary& s, uint32_t g, fragmented_temporary_buffer block) {
@@ -265,6 +270,38 @@ future<fragmented_temporary_buffer> decode_offset_index_block(const file_summary
     const byte_array_view input(block);
     thrift::fragment_range_source<byte_array_view> source(input);
     thrift::decoder d(source, input.size_bytes());
+    // In an encrypted file, each OffsetIndex is a GCM module, which starts
+    // with its length. The part of the block after the modules so far.
+    const file_cipher* cipher = s.cipher();
+    byte_array_view rest = input;
+    auto next_offset_index = [&] (leaf_index c) {
+        if (!cipher) {
+            return parse_offset_index(d);
+        }
+        if (rest.size_bytes() < module_length_size) {
+            malformed("the OffsetIndex block of row group {} ends before the OffsetIndex of column {}", g, c);
+        }
+        auto length_view = rest;
+        std::array<bytes::value_type, module_length_size> length_field;
+        read_fragmented(length_view, length_field.size(), length_field.data());
+        uint32_t length;
+        std::memcpy(&length, length_field.data(), sizeof(length));
+        length = le_to_cpu(length);
+        if (length > rest.size_bytes() - module_length_size) {
+            malformed("the OffsetIndex of column {} in row group {} has {} bytes, the block has {} left", c, g, length, rest.size_bytes());
+        }
+        const auto plain = cipher->decrypt_gcm(module_id{.type = module_type::offset_index, .row_group = g, .column = c},
+                rest.prefix(module_length_size + length));
+        rest.remove_prefix(module_length_size + length);
+        const byte_array_view plain_view(plain);
+        thrift::fragment_range_source<byte_array_view> plain_source(plain_view);
+        thrift::decoder pd(plain_source, plain_view.size_bytes());
+        auto oi = parse_offset_index(pd);
+        if (pd.remaining()) {
+            malformed("the OffsetIndex of column {} in row group {} has {} trailing bytes", c, g, pd.remaining());
+        }
+        return oi;
+    };
     // Where the next in-place chunk starts.
     uint64_t pos = region_start;
     for (leaf_index c = 0; c < s.columns().size(); ++c) {
@@ -272,9 +309,11 @@ future<fragmented_temporary_buffer> decode_offset_index_block(const file_summary
             chunks.push_back(compact_chunk{.start = uint32_t(pos - region_start), .first_page = uint32_t(pages.size()), .pages = 0});
             continue;
         }
-        const auto oi = parse_offset_index(d);
+        const auto oi = next_offset_index(c);
         const auto& locations = oi.page_locations;
-        if (locations.empty() || locations.size() > std::numeric_limits<uint32_t>::max()) {
+        // An encrypted file holds the ordinal of a page in 16 bits.
+        const uint64_t max_pages = cipher ? uint64_t(max_module_ordinal) + 1 : std::numeric_limits<uint32_t>::max();
+        if (locations.empty() || locations.size() > max_pages) {
             malformed("the OffsetIndex of column {} in row group {} has {} pages", c, g, locations.size());
         }
         const compact_chunk ch{.start = uint32_t(pos - region_start), .first_page = uint32_t(pages.size()), .pages = uint32_t(locations.size())};
@@ -312,8 +351,8 @@ future<fragmented_temporary_buffer> decode_offset_index_block(const file_summary
     if (pos != region_end) {
         malformed("the chunks of row group {} end at {}, its OffsetIndex block starts at {}", g, pos, region_end);
     }
-    if (d.remaining()) {
-        malformed("the OffsetIndex block of row group {} has {} trailing bytes", g, d.remaining());
+    if (const uint64_t trailing = cipher ? rest.size_bytes() : d.remaining()) {
+        malformed("the OffsetIndex block of row group {} has {} trailing bytes", g, trailing);
     }
     auto compact = fragmented_temporary_buffer::allocate_to_fit(chunks.size() * sizeof(compact_chunk) + pages.size() * sizeof(compact_page));
     auto out = compact.get_ostream();
@@ -341,6 +380,13 @@ void check_page_sizes(const page_header& h, uint64_t body_size) {
     }
 }
 
+void to_plaintext_sizes(page_header& h) {
+    if (uint64_t(h.compressed_page_size) < ctr_module_overhead) {
+        malformed("an encrypted page has {} bytes after its header, fewer than the {} bytes of a CTR module", h.compressed_page_size, ctr_module_overhead);
+    }
+    h.compressed_page_size -= ctr_module_overhead;
+}
+
 namespace {
 
 // A byte_source over the fragments of a view.
@@ -364,15 +410,44 @@ public:
 } // anonymous namespace
 
 template <FragmentedView View>
-page_header_in_file parse_page_header_in_file(View page) {
-    view_source source(page);
-    thrift::decoder d(source, std::min<uint64_t>(page.size_bytes(), max_page_header_size));
+page_header_in_file parse_page_header_in_file(View page, leaf_index c, const page_decryption* decryption, bool dictionary) {
+    if (!decryption) {
+        view_source source(page);
+        thrift::decoder d(source, std::min<uint64_t>(page.size_bytes(), max_page_header_size));
+        auto h = parse_page_header(d);
+        return page_header_in_file{.header = std::move(h), .size = d.position()};
+    }
+    if (page.size_bytes() < module_length_size) {
+        malformed("an encrypted page of column {} has {} bytes", c, page.size_bytes());
+    }
+    auto length_view = page;
+    std::array<bytes::value_type, module_length_size> length_field;
+    read_fragmented(length_view, length_field.size(), length_field.data());
+    uint32_t length;
+    std::memcpy(&length, length_field.data(), sizeof(length));
+    length = le_to_cpu(length);
+    if (length > page.size_bytes() - module_length_size || length > max_page_header_size + gcm_module_overhead) {
+        malformed("the encrypted header of a page of column {} has {} bytes, the page has {}", c, length, page.size_bytes());
+    }
+    const module_id id{
+        .type = dictionary ? module_type::dictionary_page_header : module_type::data_page_header,
+        .row_group = decryption->row_group,
+        .column = c,
+        .page = dictionary ? 0 : decryption->page,
+    };
+    const auto plain = decryption->cipher.decrypt_gcm(id, page.prefix(module_length_size + length));
+    const byte_array_view plain_view(plain);
+    thrift::fragment_range_source<byte_array_view> source(plain_view);
+    thrift::decoder d(source, plain_view.size_bytes());
     auto h = parse_page_header(d);
-    return page_header_in_file{.header = std::move(h), .size = d.position()};
+    if (d.remaining()) {
+        malformed("the encrypted header of a page of column {} has {} trailing bytes", c, d.remaining());
+    }
+    return page_header_in_file{.header = std::move(h), .size = module_length_size + length};
 }
 
-template page_header_in_file parse_page_header_in_file(byte_array_view);
-template page_header_in_file parse_page_header_in_file(single_fragmented_view);
+template page_header_in_file parse_page_header_in_file(byte_array_view, leaf_index, const page_decryption*, bool);
+template page_header_in_file parse_page_header_in_file(single_fragmented_view, leaf_index, const page_decryption*, bool);
 
 void check_page_checksum(const page_header& h, uint32_t crc) {
     if (crc != uint32_t(*h.crc)) {
@@ -454,16 +529,21 @@ namespace {
 
 struct parsed_header {
     page_header header;
-    // The page body, after the header.
+    // The page body, after the header, as in the file.
     byte_array_view body;
 };
 
-// Parses and checks the header, without the checksum of the body.
-parsed_header parse_header_only(byte_array_view page) {
-    auto h = parse_page_header_in_file(page);
+// Parses and checks the header, without the checksum of the body. In an
+// encrypted file, the sizes of the header are those of the plaintext, see
+// to_plaintext_sizes().
+parsed_header parse_header_only(byte_array_view page, leaf_index c, const page_decryption* decryption, bool dictionary) {
+    auto h = parse_page_header_in_file(page, c, decryption, dictionary);
     parsed_header r{.header = std::move(h.header), .body = page};
     r.body.remove_prefix(h.size);
     check_page_sizes(r.header, r.body.size_bytes());
+    if (decryption) {
+        to_plaintext_sizes(r.header);
+    }
     return r;
 }
 
@@ -519,8 +599,8 @@ static size_t decoded_value_size(physical_type t) noexcept {
 }
 
 future<checked_dictionary_page> check_dictionary_page(const leaf_column& col, leaf_index c, fragmented_temporary_buffer page,
-        uint64_t max_uncompressed_size) {
-    const auto p = parse_header_only(byte_array_view(page));
+        uint64_t max_uncompressed_size, const page_decryption* decryption) {
+    const auto p = parse_header_only(byte_array_view(page), c, decryption, true);
     const auto& h = p.header;
     check_page_checksum(h, co_await body_checksum(p.body));
     check_uncompressed_size(c, h, max_uncompressed_size);
@@ -529,10 +609,12 @@ future<checked_dictionary_page> check_dictionary_page(const leaf_column& col, le
     r._header_size = page.size_bytes() - p.body.size_bytes();
     r._header = std::move(p.header);
     r._bytes = std::move(page);
+    r._cipher = decryption ? &decryption->cipher : nullptr;
     const uint64_t entries = r._header.dictionary_page->num_values;
-    // The body, uncompressed, which the dictionary copies, and the dictionary.
+    // The body, decrypted and uncompressed, which the dictionary copies, and the dictionary.
     const uint64_t body = r._header.uncompressed_page_size;
-    r._decode_memory = sizeof(any_dictionary) + (col.codec == compression_codec::uncompressed ? 0 : body)
+    const uint64_t decrypted = r._cipher ? r._header.compressed_page_size : 0;
+    r._decode_memory = sizeof(any_dictionary) + decrypted + (col.codec == compression_codec::uncompressed ? 0 : body)
             + dictionary_compact_size(col.type, body, entries);
     co_return r;
 }
@@ -543,7 +625,12 @@ future<any_dictionary> decode_dictionary_page(const leaf_column& col, leaf_index
     auto body = byte_array_view(page._bytes);
     body.remove_prefix(page._header_size);
     // The dictionary copies the body, so it keeps neither the buffers that
-    // the page was read into nor the decompressed body.
+    // the page was read into nor the decrypted or the decompressed body.
+    fragmented_temporary_buffer decrypted;
+    if (page._cipher) {
+        decrypted = page._cipher->decrypt_ctr(body);
+        body = byte_array_view(decrypted);
+    }
     fragmented_temporary_buffer decompressed;
     if (col.codec != compression_codec::uncompressed) {
         decompressed = co_await compressor.decompress(c, body, h.uncompressed_page_size);
@@ -690,9 +777,9 @@ public:
 };
 
 future<decoded_page::checked_page> decoded_page::check(const leaf_column& col, leaf_index c, fragmented_temporary_buffer page, uint64_t rows,
-        uint64_t max_uncompressed_size, uint64_t max_values) {
+        uint64_t max_uncompressed_size, uint64_t max_values, const page_decryption* decryption) {
     checked_page r;
-    auto parsed = parse_header_only(byte_array_view(page));
+    auto parsed = parse_header_only(byte_array_view(page), c, decryption, false);
     check_uncompressed_size(c, parsed.header, max_uncompressed_size);
     check_page_checksum(parsed.header, co_await body_checksum(parsed.body));
     check_data_page_header(col, c, parsed.header, rows);
@@ -705,6 +792,7 @@ future<decoded_page::checked_page> decoded_page::check(const leaf_column& col, l
     r._header = std::move(parsed.header);
     r._rows = rows;
     r._bytes = std::move(page);
+    r._cipher = decryption ? &decryption->cipher : nullptr;
     const uint64_t levels = dp.repetition_levels_byte_length + dp.definition_levels_byte_length;
     const uint64_t decompressed = dp.is_compressed && col.codec != compression_codec::uncompressed
             ? r._header.uncompressed_page_size - levels : 0;
@@ -715,7 +803,9 @@ future<decoded_page::checked_page> decoded_page::check(const leaf_column& col, l
     // kind of level.
     const uint64_t entries = dp.num_values;
     const uint64_t level_memory = (levels + 2) * sizeof(segment) + std::min(entries, 8 * levels) * (col.max_rep ? 2 : 1);
-    r._decode_memory = sizeof(decoded_page) + decompressed + uint64_t(dp.num_values - dp.num_nulls) * decoded_value_size(col.type) + level_memory;
+    const uint64_t decrypted = r._cipher ? r._header.compressed_page_size : 0;
+    r._decode_memory = sizeof(decoded_page) + decrypted + decompressed + uint64_t(dp.num_values - dp.num_nulls) * decoded_value_size(col.type)
+            + level_memory;
     co_return r;
 }
 
@@ -729,6 +819,13 @@ future<std::unique_ptr<decoded_page>> decoded_page::decode(const leaf_column& co
     p->_null_threshold = col.null_threshold();
     parsed_header parsed{.header = std::move(page._header), .body = byte_array_view(p->_page)};
     parsed.body.remove_prefix(page._header_size);
+    if (page._cipher) {
+        // The page keeps the decrypted body, and drops the bytes as fetched.
+        auto decrypted = page._cipher->decrypt_ctr(parsed.body);
+        p->_page = std::move(decrypted);
+        p->_decrypted = true;
+        parsed.body = byte_array_view(p->_page);
+    }
     const auto& h = parsed.header;
     const auto& dp = *h.data_page_v2;
     const int64_t rep_length = dp.repetition_levels_byte_length;

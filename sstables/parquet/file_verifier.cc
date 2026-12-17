@@ -186,7 +186,7 @@ class verifier {
         footer_totals_checker checker(_totals, [this] (sstring what) { report(std::move(what)); });
         std::exception_ptr ex;
         try {
-            co_await parse_file_metadata(in, length, checker);
+            co_await parse_footer(in, length, _s, checker);
         } catch (...) {
             ex = std::current_exception();
         }
@@ -209,19 +209,35 @@ class verifier {
         return fmt::to_string(fmt::join(col.path, "."));
     }
 
+    // The decryption of a page of row group `g` in an encrypted file.
+    std::optional<page_decryption> decryption(uint32_t g, uint32_t page = 0) const {
+        if (!_s.cipher()) {
+            return std::nullopt;
+        }
+        if (page > max_module_ordinal) {
+            malformed("a chunk of row group {} has more than {} pages", g, uint64_t(max_module_ordinal) + 1);
+        }
+        return page_decryption{*_s.cipher(), g, page};
+    }
+
     // Parses the header of the page at the reader's position, without
     // consuming it. The page has at most `max_size` bytes. Returns the
-    // header and its size.
-    future<page_header_in_file> read_header(uint64_t max_size) {
-        auto window = co_await _r.peek(std::min(max_size, max_page_header_size));
-        co_return parse_page_header_in_file(single_fragmented_view(bytes_view(reinterpret_cast<const int8_t*>(window.data()), window.size())));
+    // header and its size in the file. In an encrypted file, the header is
+    // decrypted, and its sizes are still those in the file: the caller
+    // applies to_plaintext_sizes() after check_page_sizes().
+    future<page_header_in_file> read_header(uint64_t max_size, leaf_index c, const std::optional<page_decryption>& decryption, bool dictionary) {
+        const uint64_t overhead = decryption ? gcm_module_overhead : 0;
+        auto window = co_await _r.peek(std::min(max_size, max_page_header_size + overhead));
+        co_return parse_page_header_in_file(single_fragmented_view(bytes_view(reinterpret_cast<const int8_t*>(window.data()), window.size())),
+                c, decryption ? &*decryption : nullptr, dictionary);
     }
 
     // Consumes the body of a page whose header is consumed and passed
-    // check_page_sizes(), and checks its CRC.
-    future<> verify_body(const page_header& h, const leaf_column& col, uint32_t g, std::string_view what) {
+    // check_page_sizes(), and checks its CRC. `body_size` is its size in
+    // the file.
+    future<> verify_body(const page_header& h, uint64_t body_size, const leaf_column& col, uint32_t g, std::string_view what) {
         uint32_t crc = crc32_utils::init_checksum();
-        co_await _r.consume(h.compressed_page_size, &crc);
+        co_await _r.consume(body_size, &crc);
         if (crc != uint32_t(*h.crc)) {
             report(seastar::format("{} of column {} in row group {}: page checksum mismatch: computed {:#x}, the header says {:#x}",
                     what, column_name(col), g, crc, uint32_t(*h.crc)));
@@ -229,18 +245,23 @@ class verifier {
     }
 
     // Verifies a page of `size` bytes at the reader's position, which an
-    // OffsetIndex locates. `check` checks its header. A problem is reported,
-    // and the reader moves to the end of the page.
-    future<> verify_located_page(uint64_t size, const leaf_column& col, leaf_index c, uint32_t g, std::string_view what,
-            std::function<void(const page_header&)> check) {
+    // OffsetIndex locates. It is the dictionary page of its chunk, or data
+    // page `j`. `check` checks its header. A problem is reported, and the
+    // reader moves to the end of the page.
+    future<> verify_located_page(uint64_t size, const leaf_column& col, leaf_index c, uint32_t g, bool dictionary, uint32_t j,
+            std::string_view what, std::function<void(const page_header&)> check) {
         const uint64_t end = _r.position() + size;
         std::optional<page_header_in_file> header;
         std::optional<sstring> error;
         try {
             // The window of read_header() ends at the end of the page, so
             // the header fits in the page.
-            header = co_await read_header(size);
+            const auto d = decryption(g, j);
+            header = co_await read_header(size, c, d, dictionary);
             check_page_sizes(header->header, size - header->size);
+            if (d) {
+                to_plaintext_sizes(header->header);
+            }
             check_uncompressed_size(c, header->header, _s.row_group(g).max_chunk_uncompressed_size);
             check(header->header);
         } catch (const malformed_sstable_exception& e) {
@@ -254,7 +275,7 @@ class verifier {
         }
         add_page(g, header->header, header->size);
         co_await _r.consume(header->size);
-        co_await verify_body(header->header, col, g, what);
+        co_await verify_body(header->header, end - _r.position(), col, g, what);
     }
 
     // Reads [offset, offset + size) with requests that are aligned to the
@@ -306,7 +327,7 @@ class verifier {
                 }
                 const auto& col = _s.column(c);
                 if (_s.has_dictionary(g, c)) {
-                    co_await verify_located_page(idx->dictionary_size(c), col, c, g, "the dictionary page", [&] (const page_header& h) {
+                    co_await verify_located_page(idx->dictionary_size(c), col, c, g, true, 0, "the dictionary page", [&] (const page_header& h) {
                         check_dictionary_page_header(col, c, h);
                     });
                 }
@@ -314,7 +335,7 @@ class verifier {
                 for (uint32_t j = 0; j < idx->pages(c); ++j) {
                     const auto page = idx->page_at(c, j);
                     const uint64_t rows = idx->page_end_row(c, j) - page.first_row;
-                    co_await verify_located_page(page.size, col, c, g, "a data page", [&] (const page_header& h) {
+                    co_await verify_located_page(page.size, col, c, g, false, j, "a data page", [&] (const page_header& h) {
                         check_data_page_header(col, c, h, rows);
                         const auto enc = h.data_page_v2->enc;
                         if ((enc == encoding::rle_dictionary || enc == encoding::plain_dictionary) && !_s.has_dictionary(g, c)) {
@@ -348,16 +369,24 @@ class verifier {
                     if (aborted()) {
                         co_return;
                     }
-                    for (uint64_t left = _s.row_group_rows(g); left;) {
+                    // The pages of the chunk. In an encrypted file, their
+                    // headers have the ordinals of row group `g`.
+                    uint32_t j = 0;
+                    for (uint64_t left = _s.row_group_rows(g); left; ++j) {
                         if (_r.position() >= end) {
                             malformed("the late chunks end at {}, before the chunk of column {} in row group {}", end, column_name(col), g);
                         }
-                        auto [h, header_size] = co_await read_header(end - _r.position());
+                        const auto d = decryption(g, j);
+                        auto [h, header_size] = co_await read_header(end - _r.position(), c, d, false);
                         if (h.compressed_page_size < 0 || uint64_t(h.compressed_page_size) > end - _r.position() - header_size) {
                             malformed("a late page of column {} in row group {} at {} has {} bytes, the footer starts at {}",
                                     column_name(col), g, _r.position(), h.compressed_page_size, end);
                         }
-                        check_page_sizes(h, h.compressed_page_size);
+                        const uint64_t body_size = h.compressed_page_size;
+                        check_page_sizes(h, body_size);
+                        if (d) {
+                            to_plaintext_sizes(h);
+                        }
                         check_uncompressed_size(c, h, _s.row_group(g).max_chunk_uncompressed_size);
                         const int64_t rows = h.data_page_v2 ? h.data_page_v2->num_rows : 0;
                         check_data_page_header(col, c, h, rows);
@@ -367,7 +396,7 @@ class verifier {
                         }
                         add_page(g, h, header_size);
                         co_await _r.consume(header_size);
-                        co_await verify_body(h, col, g, "a late page");
+                        co_await verify_body(h, body_size, col, g, "a late page");
                         left -= rows;
                     }
                     co_await coroutine::maybe_yield();
@@ -407,11 +436,12 @@ public:
         if (_options.file_size < magic.size() + trailer_size || _s.footer_offset() > footer_end) {
             malformed("a file of {} bytes cannot hold a footer at {}", _options.file_size, _s.footer_offset());
         }
-        auto head = co_await _r.peek(magic.size());
-        if (std::string_view(head.data(), head.size()) != magic) {
-            report("the file does not start with the Parquet magic bytes");
+        const auto expected_magic = _s.magic_bytes();
+        auto head = co_await _r.peek(expected_magic.size());
+        if (std::string_view(head.data(), head.size()) != expected_magic) {
+            report(seastar::format("the file does not start with the magic bytes {}", expected_magic));
         }
-        co_await _r.consume(magic.size());
+        co_await _r.consume(expected_magic.size());
         for (uint32_t g = 0; g < _s.row_groups(); ++g) {
             if (aborted()) {
                 co_return _errors;

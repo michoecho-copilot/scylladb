@@ -11,7 +11,8 @@
 //
 // The oracle is an in-memory model of the columns: the entries that the test
 // appended to our writer. The files are read from memory, through a
-// seastar::file that records every read.
+// seastar::file that records every read. Files with modular encryption are
+// read with their data key, and damaged to check that the reader detects it.
 //
 // Random inputs come from fixed seeds, so the tests are repeatable.
 
@@ -49,7 +50,9 @@
 #include "sstables/checksum_utils.hh"
 #include "sstables/exceptions.hh"
 #include "sstables/file_writer.hh"
+#include "sstables/parquet/encryption.hh"
 #include "sstables/parquet/file_summary.hh"
+#include "sstables/parquet/file_verifier.hh"
 #include "sstables/parquet/metadata.hh"
 #include "sstables/parquet/page_decoder.hh"
 #include "sstables/parquet/reader.hh"
@@ -128,8 +131,8 @@ struct model {
         return es.empty() ? std::vector<entry>{entry{}} : es;
     }
     // Whether the column is in the file's schema. With whole units
-    // (writer_config::whole_units), it is if a leaf of its unit (top-level
-    // field) is.
+    // (writer_config::whole_units), as in an encrypted file, it is if a leaf
+    // of its unit (top-level field) is.
     bool included(column_id c, bool whole_units = false) const {
         if (!whole_units) {
             return has_content(c);
@@ -190,13 +193,19 @@ struct written_file {
     std::string data;
     pq::writer_result result;
     bool whole_units = false;
+    // The data key of an encrypted file.
+    std::optional<pq::data_key> key;
 };
 
 written_file write_model(const model& m, pq::writer_config cfg) {
     memory_data_sink_buffers bufs;
     sstables::file_writer fw(data_sink(std::make_unique<memory_data_sink>(bufs)));
     written_file f;
-    f.whole_units = cfg.whole_units;
+    // Encryption implies whole units.
+    f.whole_units = cfg.whole_units || cfg.encryption.has_value();
+    if (cfg.encryption) {
+        f.key = cfg.encryption->key;
+    }
     {
         pq::writer w(fw, m.schema, cfg);
         for (size_t row = 0; row < m.rows; ++row) {
@@ -223,9 +232,9 @@ struct opened_file {
     pq::file_summary summary;
 };
 
-std::unique_ptr<opened_file> open_file(const std::string& data, std::optional<uint32_t> crc) {
+std::unique_ptr<opened_file> open_file(const std::string& data, std::optional<uint32_t> crc, std::optional<pq::data_key> key = std::nullopt) {
     auto [f, impl] = tests::make_memory_file(data);
-    auto summary = pq::read_file_summary(f, data.size(), crc).get();
+    auto summary = pq::read_file_summary(f, data.size(), crc, std::move(key)).get();
     return std::make_unique<opened_file>(opened_file{f, impl, std::move(summary)});
 }
 
@@ -259,7 +268,7 @@ struct read_column {
 };
 
 // The projection of `cols` of the model, and the columns' properties, in a
-// file written with `whole_units`.
+// file written with `whole_units`. An encrypted file keeps whole units.
 std::pair<std::vector<std::optional<pq::leaf_index>>, std::vector<read_column>>
 projection_of(const model& m, const pq::file_summary& s, const std::vector<column_id>& cols, bool whole_units = false) {
     std::vector<std::optional<pq::leaf_index>> projection;
@@ -268,7 +277,7 @@ projection_of(const model& m, const pq::file_summary& s, const std::vector<colum
         const auto path = m.schema.path(c);
         std::vector<std::string_view> p(path.begin(), path.end());
         auto leaf = s.find_column(std::span<const std::string_view>(p));
-        BOOST_REQUIRE_EQUAL(leaf.has_value(), m.included(c, whole_units));
+        BOOST_REQUIRE_EQUAL(leaf.has_value(), m.included(c, whole_units || s.cipher() != nullptr));
         const auto& col = m.schema.get_column(c);
         read_column rc{.id = c, .type = col.type, .max_def = col.max_def, .max_rep = col.max_rep, .null_threshold = col.max_def};
         if (leaf) {
@@ -419,7 +428,7 @@ void scan_parked(pq::reader& r, const model& m, const std::vector<read_column>& 
 }
 
 void read_and_check(const written_file& f, const model& m) {
-    auto o = open_file(f.data, f.result.footer.crc32);
+    auto o = open_file(f.data, f.result.footer.crc32, f.key);
     BOOST_REQUIRE_EQUAL(o->summary.rows(), m.rows);
     BOOST_REQUIRE_EQUAL(o->summary.row_groups(), f.result.row_groups);
     BOOST_REQUIRE_EQUAL(o->summary.key_value_metadata().size(), 1);
@@ -770,50 +779,57 @@ SEASTAR_THREAD_TEST_CASE(test_page_memory_is_charged_to_the_permit) {
     auto cfg = pq::writer_config{.codec = pq::compression_codec::lz4_raw};
     cfg.min_page_size = 0;
     cfg.max_page_set_rows = 1;
-    const auto f = write_model(m, cfg);
-    auto o = open_file(f.data, f.result.footer.crc32);
+    // In an encrypted file, the decrypted body is charged too.
+    for (bool encrypted : {false, true}) {
+        BOOST_TEST_MESSAGE(fmt::format("encrypted: {}", encrypted));
+        if (encrypted) {
+            cfg.encryption = pq::file_encryption{.key = pq::data_key::generate(16)};
+        }
+        const auto f = write_model(m, cfg);
+        auto o = open_file(f.data, f.result.footer.crc32, f.key);
 
-    const ssize_t memory = 1 << 20;
-    reader_concurrency_semaphore semaphore(reader_concurrency_semaphore::for_tests{}, "test", 100, memory, 100,
-            utils::updateable_value<uint32_t>(2));
-    auto stop = deferred_stop(semaphore);
-    auto permit = semaphore.obtain_permit(nullptr, "read", 0, db::no_timeout, {}).get();
-    auto sponge = semaphore.obtain_permit(nullptr, "sponge", 0, db::no_timeout, {}).get();
+        const ssize_t memory = 1 << 20;
+        reader_concurrency_semaphore semaphore(reader_concurrency_semaphore::for_tests{}, "test", 100, memory, 100,
+                utils::updateable_value<uint32_t>(2));
+        auto stop = deferred_stop(semaphore);
+        auto permit = semaphore.obtain_permit(nullptr, "read", 0, db::no_timeout, {}).get();
+        auto sponge = semaphore.obtain_permit(nullptr, "sponge", 0, db::no_timeout, {}).get();
 
-    local_metadata_cache cache;
-    const auto [projection, info] = projection_of(m, o->summary, {big});
-    pq::reader r(o->f, o->summary, cache, projection, pq::reader_options{.policy = policy_of(true), .permit = permit});
-    auto& c = r.cursor(0);
-    // The eager read-ahead fetches the whole file with the first page.
-    c.seek(0).get();
-    const auto reads = r.stats().reads;
-    BOOST_REQUIRE_LT(semaphore.consumed_resources().memory, memory);
+        local_metadata_cache cache;
+        const auto [projection, info] = projection_of(m, o->summary, {big});
+        pq::reader r(o->f, o->summary, cache, projection, pq::reader_options{.policy = policy_of(true), .permit = permit});
+        auto& c = r.cursor(0);
+        // The eager read-ahead fetches the whole file with the first page.
+        c.seek(0).get();
+        const auto reads = r.stats().reads;
+        BOOST_REQUIRE_LT(semaphore.consumed_resources().memory, memory);
 
-    // The sponge takes all memory beyond the serialize limit, and becomes
-    // the only permit that gets more.
-    auto sponge_units = sponge.request_memory(3 * memory).get();
-    sponge_units.add(sponge.request_memory(1).get());
-    auto load = c.seek(2);
-    // In debug mode, the load may yield before it asks for memory.
-    for (int i = 0; i < 100 && !load.available() && !semaphore.get_stats().reads_enqueued_for_memory; ++i) {
-        seastar::thread::yield();
+        // The sponge takes all memory beyond the serialize limit, and becomes
+        // the only permit that gets more.
+        auto sponge_units = sponge.request_memory(3 * memory).get();
+        sponge_units.add(sponge.request_memory(1).get());
+        auto load = c.seek(2);
+        // In debug mode, the load may yield before it asks for memory.
+        for (int i = 0; i < 100 && !load.available() && !semaphore.get_stats().reads_enqueued_for_memory; ++i) {
+            seastar::thread::yield();
+        }
+        BOOST_REQUIRE(!load.available());
+        BOOST_REQUIRE_EQUAL(semaphore.get_stats().reads_enqueued_for_memory, 1);
+        sponge_units.reset_to_zero();
+        load.get();
+        BOOST_REQUIRE_EQUAL(r.stats().reads, reads);
+        check_row(c, m, info[0]);
+        // The decompressed page is charged while the cursor holds it.
+        BOOST_REQUIRE_GE(semaphore.consumed_resources().memory, ssize_t(big_size));
+
+        r.release_pages();
+        BOOST_REQUIRE_LT(semaphore.consumed_resources().memory, 64 << 10);
+        // A released cursor reads its page again.
+        c.seek(2).get();
+        check_row(c, m, info[0]);
+        BOOST_REQUIRE_GT(r.stats().reads, reads);
+        r.close().get();
     }
-    BOOST_REQUIRE(!load.available());
-    BOOST_REQUIRE_EQUAL(semaphore.get_stats().reads_enqueued_for_memory, 1);
-    sponge_units.reset_to_zero();
-    load.get();
-    BOOST_REQUIRE_EQUAL(r.stats().reads, reads);
-    check_row(c, m, info[0]);
-    // The decompressed page is charged while the cursor holds it.
-    BOOST_REQUIRE_GE(semaphore.consumed_resources().memory, ssize_t(big_size));
-
-    r.release_pages();
-    BOOST_REQUIRE_LT(semaphore.consumed_resources().memory, 64 << 10);
-    // A released cursor reads its page again.
-    c.seek(2).get();
-    check_row(c, m, info[0]);
-    BOOST_REQUIRE_GT(r.stats().reads, reads);
-    r.close().get();
 }
 
 namespace {
@@ -2952,9 +2968,10 @@ namespace {
 // Reads all columns of the file. Returns true if the data matches the
 // model, false if the reader raised the malformed sstable error. Any other
 // outcome fails the test.
-bool read_all(const std::string& data, std::optional<uint32_t> crc, const model& m, bool forward = true) {
+bool read_all(const std::string& data, std::optional<uint32_t> crc, const model& m, bool forward = true,
+        std::optional<pq::data_key> key = std::nullopt) {
     try {
-        auto o = open_file(data, crc);
+        auto o = open_file(data, crc, std::move(key));
         auto [projection, info] = projection_of(m, o->summary, all_columns(m));
         if (o->summary.rows() != m.rows) {
             BOOST_FAIL("a damaged file opened with a different row count");
@@ -3395,4 +3412,221 @@ SEASTAR_THREAD_TEST_CASE(test_summary_memory) {
         // 24 bytes per row group and 2 bits per chunk, plus the schema.
         BOOST_REQUIRE_LE(sm.memory_usage(), 64 << 10);
     }
+}
+
+// Modular encryption
+
+namespace {
+
+// The model of the corruption tests, with a column of a few long values,
+// whose chunks have dictionary pages.
+model encryption_model() {
+    auto m = corruption_model();
+    pq::schema s = m.schema;
+    const auto e = s.add_column(pq::schema::root, "e", repetition_type::optional, physical_type::byte_array);
+    model r(std::move(s));
+    r.add_rows(m.rows);
+    for (column_id c = 0; c < m.columns.size(); ++c) {
+        r.columns[c] = m.columns[c];
+    }
+    for (size_t row = 0; row < r.rows; ++row) {
+        r.columns[e][row].push_back(entry{.def = 1, .value = std::string(40, char('a' + row % 3))});
+    }
+    return r;
+}
+
+pq::writer_config with_encryption(pq::writer_config cfg, size_t key_length) {
+    cfg.encryption = pq::file_encryption{.key = pq::data_key::generate(key_length)};
+    return cfg;
+}
+
+// Reads the whole file sequentially, with the small row groups streamed.
+void stream_and_check(const written_file& f, const model& m) {
+    auto o = open_file(f.data, f.result.footer.crc32, f.key);
+    auto [projection, info] = projection_of(m, o->summary, all_columns(m));
+    local_metadata_cache cache;
+    std::vector<byte_range> opened;
+    pq::reader r(o->f, o->summary, cache, projection, pq::reader_options{
+        .hint = pq::read_hint::sequential,
+        .open_stream = recording_opener(o->f, opened),
+    });
+    scan_range(r, m, info, 0, m.rows);
+    r.close().get();
+}
+
+// The pages of a file, by the OffsetIndexes: where each header and each
+// dictionary page starts.
+struct page_place {
+    uint64_t offset;
+    uint64_t size;
+    bool dictionary;
+    // The reader never reads a chunk that is entirely null.
+    bool all_null;
+};
+
+std::vector<page_place> pages_of(const opened_file& o) {
+    std::vector<page_place> r;
+    for (uint32_t g = 0; g < o.summary.row_groups(); ++g) {
+        const auto idx = read_index(o, g);
+        for (pq::leaf_index c = 0; c < o.summary.columns().size(); ++c) {
+            if (!o.summary.in_place(g, c)) {
+                continue;
+            }
+            const bool all_null = o.summary.all_null(g, c);
+            if (o.summary.has_dictionary(g, c)) {
+                r.push_back({idx->chunk_start(c), idx->dictionary_size(c), true, all_null});
+            }
+            for (uint32_t j = 0; j < idx->pages(c); ++j) {
+                const auto p = idx->page_at(c, j);
+                r.push_back({p.offset, p.size, false, all_null});
+            }
+        }
+    }
+    return r;
+}
+
+uint64_t verify(const std::string& data, const pq::file_summary& s, uint32_t footer_crc) {
+    auto [f, impl] = tests::make_memory_file(data);
+    auto in = make_file_input_stream(f);
+    auto close = deferred_close(in);
+    return pq::verify_file(in, f, s, pq::verify_options{.file_size = data.size(), .footer_crc32 = footer_crc},
+            [] (sstring what) { BOOST_TEST_MESSAGE(what); }).get();
+}
+
+} // anonymous namespace
+
+// Random files with modular encryption, at every key length, read forward,
+// backward, with skips over null runs, and streamed. With whole units, the
+// leaves of a unit that never get content are in the file, with late
+// chunks only.
+SEASTAR_THREAD_TEST_CASE(test_read_encrypted_files) {
+    std::mt19937_64 rng(41);
+    size_t dictionaries = 0;
+    size_t late = 0;
+    for (int i = 0; i < 15; ++i) {
+        const auto m = random_model(rng, 1 + rng() % 1500, 1 + rng() % 12);
+        const auto cfg = with_encryption(random_config(rng), std::array<size_t, 3>{16, 24, 32}[i % 3]);
+        BOOST_TEST_MESSAGE(fmt::format("file {}: {} rows, codec {}, key of {} bytes", i, m.rows, int(cfg.codec), cfg.encryption->key.size()));
+        const auto f = write_model(m, cfg);
+        read_and_check(f, m);
+        stream_and_check(f, m);
+        auto o = open_file(f.data, f.result.footer.crc32, f.key);
+        BOOST_REQUIRE(o->summary.cipher());
+        BOOST_REQUIRE_EQUAL(o->summary.magic_bytes(), pq::encrypted_magic);
+        BOOST_REQUIRE_EQUAL(f.data.substr(0, 4), pq::encrypted_magic);
+        BOOST_REQUIRE_EQUAL(f.data.substr(f.data.size() - 4), pq::encrypted_magic);
+        for (uint32_t g = 0; g < o->summary.row_groups(); ++g) {
+            for (pq::leaf_index c = 0; c < o->summary.columns().size(); ++c) {
+                dictionaries += o->summary.has_dictionary(g, c);
+                late += !o->summary.in_place(g, c);
+            }
+        }
+        BOOST_REQUIRE_EQUAL(verify(f.data, o->summary, f.result.footer.crc32), 0);
+    }
+    BOOST_REQUIRE_GT(dictionaries, 0);
+    BOOST_REQUIRE_GT(late, 0);
+}
+
+// The metadata cache holds the OffsetIndexes and the dictionaries of an
+// encrypted file as plaintext, so a second read decrypts no metadata.
+SEASTAR_THREAD_TEST_CASE(test_encrypted_file_metadata_cache) {
+    const auto m = encryption_model();
+    const auto f = write_model(m, with_encryption(corruption_config(pq::compression_codec::lz4_raw), 32));
+    auto o = open_file(f.data, f.result.footer.crc32, f.key);
+    auto [projection, info] = projection_of(m, o->summary, all_columns(m));
+    local_metadata_cache cache;
+    for (int i = 0; i < 2; ++i) {
+        pq::reader r(o->f, o->summary, cache, projection);
+        scan(r, m, info, true);
+        r.close().get();
+        // The first read reads and decrypts the metadata, the second takes it from the cache.
+        if (i == 0) {
+            BOOST_REQUIRE_GT(r.stats().index_reads, 0);
+            BOOST_REQUIRE_GT(r.stats().dictionary_pages_taken, 0);
+        } else {
+            BOOST_REQUIRE_EQUAL(r.stats().index_reads, 0);
+            BOOST_REQUIRE_EQUAL(r.stats().dictionary_pages_taken, 0);
+        }
+    }
+}
+
+// An encrypted file opens only with its key, and a file without encryption
+// only without one.
+SEASTAR_THREAD_TEST_CASE(test_encrypted_file_keys) {
+    const auto m = corruption_model();
+    const auto f = write_model(m, with_encryption(corruption_config(pq::compression_codec::zstd), 16));
+    BOOST_REQUIRE(read_all(f.data, f.result.footer.crc32, m, true, f.key));
+    BOOST_REQUIRE_THROW(open_file(f.data, f.result.footer.crc32), pq::encryption_key_error);
+    for (size_t key_length : {16, 24, 32}) {
+        try {
+            open_file(f.data, f.result.footer.crc32, pq::data_key::generate(key_length));
+            BOOST_FAIL("a wrong key was accepted");
+        } catch (const malformed_sstable_exception& e) {
+            BOOST_REQUIRE_MESSAGE(std::string_view(e.what()).find("the key is wrong") != std::string_view::npos, e.what());
+        }
+    }
+    const auto plain = write_model(m, corruption_config(pq::compression_codec::zstd));
+    BOOST_REQUIRE_THROW(open_file(plain.data, plain.result.footer.crc32, pq::data_key::generate(16)), pq::encryption_key_error);
+    // The magic bytes decide. A file without encryption whose magic bytes
+    // say otherwise does not decode.
+    auto renamed = plain.data;
+    renamed.replace(renamed.size() - 4, 4, pq::encrypted_magic);
+    BOOST_REQUIRE_THROW(open_file(renamed, std::nullopt, pq::data_key::generate(16)), malformed_sstable_exception);
+}
+
+// Every damaged byte of a page header, a dictionary page header, an
+// OffsetIndex, or the footer of an encrypted file fails authentication. A
+// damaged byte of a page body fails the CRC, which covers the ciphertext.
+SEASTAR_THREAD_TEST_CASE(test_encrypted_file_tampering) {
+    const auto m = encryption_model();
+    const auto f = write_model(m, with_encryption(corruption_config(pq::compression_codec::snappy), 24));
+    auto o = open_file(f.data, f.result.footer.crc32, f.key);
+    const auto pages = pages_of(*o);
+    BOOST_REQUIRE(std::ranges::any_of(pages, [] (const page_place& p) { return p.dictionary; }));
+    std::mt19937_64 rng(43);
+    size_t headers = 0;
+    size_t bodies = 0;
+    for (const auto& p : pages) {
+        // The length of the header module, and the module.
+        uint32_t length;
+        std::memcpy(&length, f.data.data() + p.offset, 4);
+        const uint64_t header_size = 4 + length;
+        BOOST_REQUIRE_LT(header_size, p.size);
+        for (uint64_t pos : {p.offset + rng() % header_size, p.offset + header_size + rng() % (p.size - header_size)}) {
+            auto damaged = f.data;
+            damaged[pos] ^= char(1 << (rng() % 8));
+            const bool forward = rng() % 2;
+            if (!p.all_null) {
+                BOOST_REQUIRE(!read_all(damaged, f.result.footer.crc32, m, forward, f.key));
+            }
+            BOOST_REQUIRE_GE(verify(damaged, o->summary, f.result.footer.crc32), 1);
+            ++(pos < p.offset + header_size ? headers : bodies);
+        }
+    }
+    for (uint32_t g = 0; g < o->summary.row_groups(); ++g) {
+        const auto& rg = o->summary.row_group(g);
+        for (int i = 0; i < 4; ++i) {
+            auto damaged = f.data;
+            damaged[rg.offset_index_offset + rng() % rg.offset_index_length] ^= 1;
+            BOOST_REQUIRE(!read_all(damaged, f.result.footer.crc32, m, true, f.key));
+            BOOST_REQUIRE_GE(verify(damaged, o->summary, f.result.footer.crc32), 1);
+        }
+    }
+    // The late chunks, which the reader never reads, but the verifier does.
+    const uint64_t late_start = o->summary.region_start(o->summary.row_groups());
+    BOOST_REQUIRE_LT(late_start, o->summary.footer_offset());
+    for (int i = 0; i < 20; ++i) {
+        auto damaged = f.data;
+        damaged[late_start + rng() % (o->summary.footer_offset() - late_start)] ^= 1;
+        BOOST_REQUIRE_GE(verify(damaged, o->summary, f.result.footer.crc32), 1);
+    }
+    // Every byte of the footer: FileCryptoMetaData, whose aad_file_unique
+    // is in the AAD of every module, and the encrypted FileMetaData. The
+    // footer checksum would catch it too, so it is left out.
+    for (uint64_t pos = o->summary.footer_offset(); pos < f.data.size() - 8; ++pos) {
+        auto damaged = f.data;
+        damaged[pos] ^= 0x40;
+        BOOST_REQUIRE_THROW(open_file(damaged, std::nullopt, f.key), malformed_sstable_exception);
+    }
+    BOOST_TEST_MESSAGE(fmt::format("{} pages, {} damaged headers, {} damaged bodies", pages.size(), headers, bodies));
 }
