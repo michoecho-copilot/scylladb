@@ -751,6 +751,9 @@ protected:
         });
         sstables::sstable_writer_config cfg = _table_s.configure_writer(std::move(s));
         cfg.max_sstable_size = _max_sstable_size;
+        // compacted_fragments_writer continues in a new sstable when the
+        // writer ends one.
+        cfg.end_near_format_limits = true;
         cfg.monitor = &sstables::default_write_monitor();
         cfg.run_identifier = run_identifier;
         cfg.replay_position = _rp;
@@ -788,6 +791,8 @@ protected:
         auto monitor = std::make_unique<compaction_write_monitor>(sst, _table_s, maximum_timestamp(), _sstable_level);
         sstables::sstable_writer_config cfg = _table_s.configure_writer("garbage_collection");
         cfg.run_identifier = gc_run;
+        // Fed by a compacted_fragments_writer too.
+        cfg.end_near_format_limits = true;
         cfg.monitor = monitor.get();
         uint64_t estimated_partitions = std::max(1UL, uint64_t(ceil(partitions_per_sstable() * _estimated_droppable_tombstone_ratio)));
         auto writer = sst->get_writer(*schema(), estimated_partitions, cfg, get_encoding_stats());

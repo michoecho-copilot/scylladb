@@ -32,7 +32,9 @@
 // - Golden sstables, written by an earlier build, read and compared with
 //   content that the test builds.
 // - A Data file with Parquet modular encryption: written, opened, read,
-//   and validated with its key, and refused without it.
+//   and validated with its key, and refused without it. Near the limits of
+//   modular encryption, compaction continues in a new sstable, and other
+//   writers write all of their input or fail.
 
 #include <filesystem>
 #include <fstream>
@@ -1965,6 +1967,119 @@ SEASTAR_THREAD_TEST_CASE(test_encrypted_data_file) {
         auto rd = damaged->make_full_scan_reader(s, env.make_reader_permit());
         auto close = deferred_close(rd);
         BOOST_REQUIRE_THROW(while (rd().get()) {}, malformed_sstable_exception);
+    }).get();
+}
+
+namespace {
+
+// `partitions` partitions of this shard, of about 1 KiB each, sorted.
+utils::chunked_vector<mutation> limit_test_mutations(schema_ptr s, size_t partitions) {
+    utils::chunked_vector<mutation> muts;
+    for (int pk = 0; muts.size() < partitions; ++pk) {
+        auto m = sized_partition(s, pk, 10, [] (int) { return 100; });
+        if (s->get_sharder().shard_for_reads(m.token()) == this_shard_id()) {
+            muts.push_back(std::move(m));
+        }
+    }
+    std::ranges::sort(muts, mutation_decorated_key_less_comparator());
+    return muts;
+}
+
+// Makes every writer that configure_writer() configures, those of
+// compaction included, use `limits`, page sets of 1 KiB, and a row group
+// for each page set, so that a small file reaches the limits.
+void set_encryption_limits(test_env& env, const parquet::encrypted_file_limits& limits) {
+    env.manager().set_writer_config_tweak([limits] (sstable_writer_config& cfg) {
+        cfg.parquet_page_set_size = 1 << 10;
+        cfg.parquet_row_group_size = 0;
+        cfg.parquet_encrypted_file_limits = make_shared<const parquet::encrypted_file_limits>(limits);
+    });
+}
+
+} // anonymous namespace
+
+// Compaction ends an output sstable at the end of the partition at which
+// its encrypted Data file used three quarters of the row groups or of the
+// encryptions that modular encryption allows, and continues in a new
+// sstable. Each output stays within the limits and reads back with its
+// key, and together they hold the input in order.
+SEASTAR_THREAD_TEST_CASE(test_compaction_near_encryption_limits) {
+    test_env::do_with_async([] (test_env& env) {
+        auto s = sized_table(compression_parameters::no_compression());
+        const auto muts = limit_test_mutations(s, 200);
+        const auto key = parquet::data_key::generate(16);
+        for (bool by_row_groups : {true, false}) {
+            const auto limits = by_row_groups
+                    ? parquet::encrypted_file_limits{.row_groups = 16, .row_group_floor = 0}
+                    : parquet::encrypted_file_limits{.encryptions = 1000, .row_group_floor = 0};
+            // Two inputs without encryption, each with every other partition.
+            std::vector<shared_sstable> inputs;
+            for (size_t first : {0, 1}) {
+                utils::chunked_vector<mutation> half;
+                for (size_t i = first; i < muts.size(); i += 2) {
+                    half.push_back(muts[i]);
+                }
+                inputs.push_back(write(env, s, half, mu_parquet));
+            }
+            set_encryption_limits(env, limits);
+            auto table = env.make_table_for_tests(s);
+            auto close_table = deferred_stop(table);
+            auto make_output = [&] {
+                auto sst = env.make_sstable(s, mu_parquet);
+                sst->set_parquet_encryption(parquet::file_encryption{.key = key});
+                return sst;
+            };
+            const auto outputs = compact_sstables(env, compaction::compaction_descriptor(inputs), table, make_output).get().new_sstables;
+            env.manager().set_writer_config_tweak({});
+            testlog.info("{} output sstables", outputs.size());
+            BOOST_REQUIRE_GE(outputs.size(), 4);
+            size_t next = 0;
+            for (size_t i = 0; i < outputs.size(); ++i) {
+                const auto& summary = outputs[i]->get_parquet_file_summary();
+                BOOST_REQUIRE(summary.cipher());
+                BOOST_REQUIRE_LE(summary.row_groups(), limits.row_groups);
+                if (by_row_groups && i + 1 < outputs.size()) {
+                    BOOST_REQUIRE_GE(summary.row_groups(), 12);
+                }
+                for (const auto& m : read_all(outputs[i]->make_reader(s, env.make_reader_permit(), query::full_partition_range, s->full_slice()))) {
+                    BOOST_REQUIRE_LT(next, muts.size());
+                    assert_that(m).is_equal_to(muts[next++]);
+                }
+            }
+            BOOST_REQUIRE_EQUAL(next, muts.size());
+        }
+    }).get();
+}
+
+// A writer that does not continue in a new sstable, as in memtable flush,
+// streaming, and repair, writes all of its input while it is within the
+// limits of modular encryption, near them or not. Beyond them, it fails
+// with an error that names the limit, and does not end the sstable early,
+// which would drop the rest of its input.
+SEASTAR_THREAD_TEST_CASE(test_write_components_at_encryption_limits) {
+    test_env::do_with_async([] (test_env& env) {
+        auto s = sized_table(compression_parameters::no_compression());
+        set_encryption_limits(env, parquet::encrypted_file_limits{.row_groups = 16, .row_group_floor = 0});
+        auto cfg = env.manager().configure_writer("test");
+        BOOST_REQUIRE(!cfg.end_near_format_limits);
+        const auto key = parquet::data_key::generate(16);
+        auto write_encrypted = [&] (const utils::chunked_vector<mutation>& muts) {
+            auto sst = env.make_sstable(s, mu_parquet);
+            sst->set_parquet_encryption(parquet::file_encryption{.key = key});
+            sst->write_components(make_mutation_reader_from_mutations(s, env.make_reader_permit(), muts), muts.size(), s, cfg, encoding_stats{}).get();
+            sst->load(s->get_sharder()).get();
+            return sst;
+        };
+        // About 13 row groups: near the limit of 16, and within it.
+        const auto few = limit_test_mutations(s, 12);
+        auto sst = write_encrypted(few);
+        BOOST_REQUIRE_GE(sst->get_parquet_file_summary().row_groups(), 12);
+        BOOST_REQUIRE_LE(sst->get_parquet_file_summary().row_groups(), 16);
+        check_equal(read_all(sst->make_reader(s, env.make_reader_permit(), query::full_partition_range, s->full_slice())),
+                std::vector<mutation>(few.begin(), few.end()));
+        BOOST_REQUIRE_EXCEPTION(write_encrypted(limit_test_mutations(s, 40)), parquet::encryption_limit_exceeded, [] (const auto& e) {
+            return std::string_view(e.what()).find("more than 16 row groups") != std::string_view::npos;
+        });
     }).get();
 }
 

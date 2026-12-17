@@ -209,6 +209,13 @@ a change applies to reads that start after it.
   in compactions with many input SSTables. A change does not affect the SSTables that a running
   compaction already reads.
 
+A Data file with Parquet modular encryption has limits: at most 32767 leaf columns in the schema,
+32768 row groups, and fewer than 2\ :sup:`32` encryptions under its key. Compaction starts a new
+SSTable when a Data file has used three quarters of the row groups or of the encryptions, so it
+stays within them. A memtable flush, a repair, or a stream writes a single SSTable, and fails when
+it would exceed a limit, as does a compaction with a single partition of more than about 512 GiB
+of compressed data. Such a failure repeats on a retry.
+
 Integrity
 ---------
 

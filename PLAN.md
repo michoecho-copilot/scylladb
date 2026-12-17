@@ -434,7 +434,12 @@ Read-ahead keeps compaction, repair, and streaming bound by throughput, as the s
 - Nothing enables PME yet.
   `sstable::set_parquet_encryption()` gives the codec the data key and the key metadata, for the writer and for opening the sstable.
   The encryption extension will set it, choose between PME and file-level encryption with a cluster config option, keep the wrapped key in `Scylla.db`, and carry the key across streaming.
-  The limits of PME on row groups, leaves, and pages per chunk are also still to be enforced by the writer without failing writes.
+- The writer keeps an encrypted file within the limits of PME (`writer.hh`, `docs/dev/sstable-parquet-format.md` section 3.11).
+  Row groups grow with the file, a row group ends at 32767 page sets, and the writer counts its encryptions under the data key.
+  Near three quarters of the row groups or of the encryptions, compaction ends the sstable at a partition boundary and continues in a new one.
+  Memtable flush, streaming, and repair write a single sstable, and fail with a clear error at the limits, which a file of about 1 TiB of compressed data reaches.
+  A schema with more than 32767 leaves cannot be written with PME.
+  The encryption extension will reject such a schema or configuration change.
 - No tool writes a decrypted Data file, for now.
   If one is wanted later, the `decompress` operation of `scylla sstable` is the place: it would have to accept a Parquet sstable and copy its plaintext Data file.
 

@@ -8,6 +8,8 @@
 
 #pragma once
 
+#include <functional>
+
 #include <seastar/core/do_with.hh>
 #include <seastar/util/noncopyable_function.hh>
 #include <seastar/core/sharded.hh>
@@ -38,6 +40,7 @@ class test_env_sstables_manager : public sstables_manager {
     using sstables_manager::sstables_manager;
     std::optional<size_t> _promoted_index_block_size;
     bool _correct_pi_block_width = true;
+    std::function<void (sstable_writer_config&)> _writer_config_tweak;
 public:
     virtual sstable_writer_config configure_writer(sstring origin = "test") const override {
         auto ret = sstables_manager::configure_writer(std::move(origin));
@@ -45,7 +48,16 @@ public:
             ret.promoted_index_block_size = *_promoted_index_block_size;
         }
         ret.correct_pi_block_width = _correct_pi_block_width;
+        if (_writer_config_tweak) {
+            _writer_config_tweak(ret);
+        }
         return ret;
+    }
+
+    // Changes every writer config that configure_writer() returns, also to
+    // the writers of compaction.
+    void set_writer_config_tweak(std::function<void (sstable_writer_config&)> tweak) {
+        _writer_config_tweak = std::move(tweak);
     }
 
     void set_promoted_index_block_size(size_t promoted_index_block_size) {

@@ -398,6 +398,11 @@ public:
         }
         _last_key = std::move(*_partition_key);
         _partition_key = std::nullopt;
+        if (_cfg.end_near_format_limits && file().near_limits()) {
+            sstlog.info("Ending sstable {} early: its encrypted Parquet Data file used three quarters of the row groups or of the encryptions"
+                    " that modular encryption allows", _sst.get_filename());
+            return stop_iteration::yes;
+        }
         return file().estimated_size() < _cfg.max_sstable_size ? stop_iteration::no : stop_iteration::yes;
     }
 

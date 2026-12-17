@@ -913,12 +913,18 @@ ordinals. The writer keeps a file within the limits
   that it will write for the leaves already in the file.
 - When three quarters of the row groups (24576) or of the encryptions are
   used, the writer reports that the file is near its limits
-  (`writer::near_limits()`), so that a caller that can continue in a new
-  file ends this one at a convenient boundary.
+  (`writer::near_limits()`). Compaction then ends the sstable at the end of
+  the partition, as for the maximum sstable size, and continues in a new
+  sstable (`sstable_writer_config::end_near_format_limits`). The last
+  quarter leaves room for the partition in progress: 8192 row groups of up
+  to 64 MiB, or about 2^29 pages. Large partitions are not split.
 - A schema with more than 32767 leaves fails when the writer is created. A
   file that would need more than 32768 row groups, or more than 2^32 - 1
-  encryptions, fails the write. The error is `encryption_limit_exceeded`,
-  and it names the limit. It is deterministic, so a retry fails again.
+  encryptions, fails the write. This happens in memtable flush, streaming,
+  and repair, which write one sstable from their whole input, and in
+  compaction for a partition larger than the last quarter. The error is
+  `encryption_limit_exceeded`, and it names the limit. It is deterministic,
+  so a retry fails again.
 
 The reader decrypts the footer while it parses it, and checks the tag at its
 end. It decrypts each OffsetIndex and page header with the ordinals that their

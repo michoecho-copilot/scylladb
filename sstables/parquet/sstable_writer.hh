@@ -75,6 +75,15 @@
 //   a table without compression, as for `mt`.
 // - data_file_position_for_tests() is the ordinal of the next row: the
 //   position that the index would store for it.
+//
+// Limits of modular encryption
+// ============================
+//
+// With sstable_writer_config::end_near_format_limits, the writer also ends
+// the sstable at the end of a partition when its encrypted Data file is
+// near the limits of modular encryption (writer::near_limits()). Compaction
+// sets it, and continues in a new sstable. Other writers write one sstable
+// from their whole input, so they reach the limits and fail instead.
 
 #include <cstdint>
 #include <memory>
