@@ -440,6 +440,14 @@ Available options
        page by page. ``0`` makes them read every row group page by page. Range: ``0`` to
        ``1048576``. Default: ``2048``. It applies to reads that start after the change. See
        :doc:`Parquet SSTables </architecture/sstable/sstable-parquet>`.
+   * - ``parquet_encryption``
+     - text
+     - ``CLUSTER``, ``KEYSPACE``, ``TABLE``
+     - How encryption at rest encrypts the Data file of new Parquet SSTables of an encrypted
+       table: ``modular`` (Parquet modular encryption) or ``file`` (file-level encryption, as for
+       the other components). Default: ``modular``. With ``modular``, Parquet tools with access to
+       the keys can read the Data file. It applies to SSTables written after the change. See
+       :doc:`Encryption at Rest </operating-scylla/security/encryption-at-rest>`.
 
 .. _cql-cluster-config-yaml-options:
 

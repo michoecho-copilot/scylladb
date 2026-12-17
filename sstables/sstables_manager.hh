@@ -390,6 +390,8 @@ public:
     // value of its cluster config option for the table with schema `s`:
     // parquet_row_group_size_in_kb, parquet_page_set_size_in_kb,
     // parquet_min_page_size_in_kb, and parquet_dictionary_page_size_limit_in_kb.
+    // It also sets the scheme of encryption at rest of the Data file, from
+    // parquet_encryption.
     // Like the `sstable_data_format` option, they resolve through the table,
     // its keyspace, and the cluster, and a materialized view or a secondary
     // index follows its base table. The writer of a Parquet Data file calls it

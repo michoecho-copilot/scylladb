@@ -125,6 +125,17 @@ class partition_index_cache;
 
 extern size_t summary_byte_cost(double summary_ratio);
 
+// How encryption at rest encrypts the Data file of a Parquet sstable of an
+// encrypted table: the `parquet_encryption` cluster config option.
+enum class parquet_encryption_scheme {
+    // Parquet modular encryption (see sstables/parquet/encryption.hh). The
+    // Data file on disk is a Parquet file that Parquet tools with access to
+    // the keys can read.
+    modular,
+    // File-level encryption, as for the other components.
+    file,
+};
+
 struct sstable_writer_config {
     size_t promoted_index_block_size;
     size_t promoted_index_auto_scale_threshold;
@@ -159,6 +170,10 @@ struct sstable_writer_config {
     std::optional<uint64_t> parquet_page_set_size;
     std::optional<uint64_t> parquet_min_page_size;
     std::optional<uint64_t> parquet_dictionary_page_limit;
+    // How encryption at rest encrypts a Parquet Data file. The writer takes it,
+    // if unset, from the `parquet_encryption` cluster config option of its
+    // table, like the tunables above.
+    std::optional<parquet_encryption_scheme> parquet_encryption;
     // For tests: the Parquet writer picks the defaults of each row at random,
     // with this seed. See make_random_row_defaults_policy().
     std::optional<uint64_t> parquet_random_row_defaults_seed;
