@@ -13,6 +13,9 @@
 // starts no threads. The tests also check the layout invariants that our
 // reader will rely on, by walking the file with our own metadata parser,
 // and they check the OffsetIndexes through Arrow's page index reader.
+// Arrow decrypts the files with modular encryption, with the data key as
+// an explicit footer key, and the walk decrypts every module with the
+// identity that its position gives it.
 //
 // Random inputs come from fixed seeds, so the tests are repeatable.
 
@@ -30,6 +33,7 @@
 
 #include <seastar/core/memory.hh>
 #include <seastar/testing/thread_test_case.hh>
+#include <seastar/util/defer.hh>
 
 // Arrow's headers use std::is_trivial, which C++26 deprecates.
 #pragma GCC diagnostic push
@@ -40,6 +44,7 @@
 #include <arrow/util/key_value_metadata.h>
 #include <parquet/arrow/schema.h>
 #include <parquet/column_reader.h>
+#include <parquet/encryption/encryption.h>
 #include <parquet/file_reader.h>
 #include <parquet/metadata.h>
 #include <parquet/page_index.h>
@@ -49,6 +54,7 @@
 
 #include "sstables/file_writer.hh"
 #include "sstables/parquet/bit_util.hh"
+#include "sstables/parquet/encryption.hh"
 #include "sstables/parquet/metadata.hh"
 #include "sstables/parquet/schema.hh"
 #include "sstables/parquet/thrift.hh"
@@ -262,6 +268,8 @@ struct written_file {
     bool whole_units = false;
     // The ordinal of each column, as writer::ordinal() first reported it.
     std::vector<std::optional<uint32_t>> ordinals;
+    // Set for an encrypted file.
+    std::optional<pq::file_encryption> encryption;
 
     model::file_order order(const model& m) const {
         return m.order_in_file(row_group_ends, whole_units);
@@ -276,7 +284,9 @@ written_file write_model(const model& m, pq::writer_config cfg, std::vector<pq::
     memory_data_sink_buffers bufs;
     sstables::file_writer fw(data_sink(std::make_unique<memory_data_sink>(bufs)));
     written_file f;
-    f.whole_units = cfg.whole_units;
+    // Encryption implies whole units.
+    f.whole_units = cfg.whole_units || cfg.encryption;
+    f.encryption = cfg.encryption;
     f.ordinals.resize(m.schema.columns());
     {
         pq::writer w(fw, m.schema, cfg, std::move(handle));
@@ -336,10 +346,21 @@ written_file write_model(const model& m, pq::writer_config cfg, std::vector<pq::
     return write_model(m, std::move(cfg), std::move(kv), [] (pq::writer&, size_t) {});
 }
 
-std::unique_ptr<::parquet::ParquetFileReader> open_with_arrow(const std::string& file) {
+// Opens a file with Arrow. A file with modular encryption is opened with
+// its data key as the footer key, without the key metadata.
+std::unique_ptr<::parquet::ParquetFileReader> open_with_arrow(const std::string& file, const pq::data_key* key = nullptr) {
     ::parquet::ReaderProperties props;
     props.set_page_checksum_verification(true);
+    if (key) {
+        const auto k = key->view();
+        ::parquet::FileDecryptionProperties::Builder builder;
+        props.file_decryption_properties(builder.footer_key(::arrow::util::SecureString(std::string(reinterpret_cast<const char*>(k.data()), k.size())))->build());
+    }
     return ::parquet::ParquetFileReader::Open(std::make_shared<::arrow::io::BufferReader>(::arrow::Buffer::FromString(file)), props);
+}
+
+std::unique_ptr<::parquet::ParquetFileReader> open_with_arrow(const written_file& f) {
+    return open_with_arrow(f.data, f.encryption ? &f.encryption->key : nullptr);
 }
 
 template <typename DType>
@@ -414,7 +435,7 @@ std::string dotted(const std::vector<sstring>& path) {
 
 // Arrow reads every column of the file, and the values match the model.
 void check_with_arrow(const written_file& f, const model& m, const std::vector<pq::key_value>& kv = {}) {
-    auto reader = open_with_arrow(f.data);
+    auto reader = open_with_arrow(f);
     auto meta = reader->metadata();
     const auto cols = f.order(m).columns;
     BOOST_REQUIRE_EQUAL(meta->num_rows(), int64_t(m.rows));
@@ -463,15 +484,62 @@ uint32_t crc32_of(std::string_view s) {
     return ::crc32(0, reinterpret_cast<const Bytef*>(s.data()), s.size());
 }
 
-pq::file_metadata parse_footer(const written_file& f) {
+single_fragmented_view view_of(std::string_view s) {
+    return single_fragmented_view(bytes_view(reinterpret_cast<const int8_t*>(s.data()), s.size()));
+}
+
+std::string to_string(const fragmented_temporary_buffer& b) {
+    std::string s;
+    for (const auto& frag : b) {
+        s.append(frag.get(), frag.size());
+    }
+    return s;
+}
+
+// The plaintext of the GCM module that starts at `pos`. Sets `size` to the size of the module.
+std::string decrypt_gcm_at(const std::string& file, uint64_t pos, const pq::file_cipher& cipher, const pq::module_id& id, uint64_t& size) {
+    BOOST_REQUIRE_LE(pos + 4, file.size());
+    size = 4 + uint64_t(le32(file, pos));
+    BOOST_REQUIRE_LE(pos + size, file.size());
+    return to_string(cipher.decrypt_gcm(id, view_of(std::string_view(file).substr(pos, size))));
+}
+
+// Parses the footer. For an encrypted file, checks FileCryptoMetaData,
+// decrypts the footer, and sets `cipher` to the cipher of the file.
+pq::file_metadata parse_footer(const written_file& f, std::optional<pq::file_cipher>* cipher = nullptr) {
     const auto& file = f.data;
+    const auto magic = f.encryption ? pq::encrypted_magic : pq::magic;
     BOOST_REQUIRE_GE(file.size(), 12);
-    BOOST_REQUIRE_EQUAL(file.substr(0, 4), pq::magic);
-    BOOST_REQUIRE_EQUAL(file.substr(file.size() - 4), pq::magic);
+    BOOST_REQUIRE_EQUAL(file.substr(0, 4), magic);
+    BOOST_REQUIRE_EQUAL(file.substr(file.size() - 4), magic);
     const uint32_t length = le32(file, file.size() - 8);
     BOOST_REQUIRE_EQUAL(length, f.result.footer.size);
-    const auto footer = std::string_view(file).substr(file.size() - 8 - length, length);
+    auto footer = std::string_view(file).substr(file.size() - 8 - length, length);
     BOOST_REQUIRE_EQUAL(crc32_of(footer), f.result.footer.crc32);
+    std::string plain;
+    if (f.encryption) {
+        thrift::decoder d(std::span<const char>(footer.data(), footer.size()));
+        const auto crypto = pq::parse_file_crypto_metadata(d);
+        BOOST_REQUIRE(crypto.algorithm.k == pq::encryption_algorithm::kind::aes_gcm_ctr_v1);
+        BOOST_REQUIRE(!crypto.algorithm.aad_prefix);
+        BOOST_REQUIRE(!crypto.algorithm.supply_aad_prefix);
+        BOOST_REQUIRE_EQUAL(crypto.algorithm.aad_file_unique.value_or("").size(), pq::file_cipher::aad_file_unique_size);
+        const auto& km = f.encryption->key_metadata;
+        if (km.empty()) {
+            BOOST_REQUIRE(!crypto.key_metadata);
+        } else {
+            BOOST_REQUIRE_EQUAL(crypto.key_metadata.value_or(""), std::string_view(reinterpret_cast<const char*>(km.data()), km.size()));
+        }
+        const auto& unique = *crypto.algorithm.aad_file_unique;
+        pq::file_cipher c(f.encryption->key, bytes(reinterpret_cast<const int8_t*>(unique.data()), unique.size()));
+        uint64_t size;
+        plain = decrypt_gcm_at(file, file.size() - 8 - length + d.position(), c, pq::module_id{.type = pq::module_type::footer}, size);
+        BOOST_REQUIRE_EQUAL(d.position() + size, length);
+        footer = plain;
+        if (cipher) {
+            cipher->emplace(std::move(c));
+        }
+    }
     struct source final : thrift::byte_source {
         std::string_view data;
         std::span<const char> next() override {
@@ -493,16 +561,46 @@ struct page_info {
     int64_t first_row;
 };
 
-pq::page_header parse_page_header_at(const std::string& file, uint64_t pos, uint64_t& header_size) {
+// Where a chunk is, for the AADs of its modules in an encrypted file.
+struct chunk_crypto {
+    const pq::file_cipher& cipher;
+    uint32_t row_group;
+    uint32_t column;
+};
+
+// Parses the header of the page at `pos`. In an encrypted file, it is the
+// GCM module `id`.
+pq::page_header parse_page_header_at(const std::string& file, uint64_t pos, uint64_t& header_size, const chunk_crypto* crypto = nullptr,
+        pq::module_id id = {}) {
+    if (crypto) {
+        const auto plain = decrypt_gcm_at(file, pos, crypto->cipher, id, header_size);
+        thrift::decoder d(std::span<const char>(plain.data(), plain.size()));
+        auto h = pq::parse_page_header(d);
+        BOOST_REQUIRE_EQUAL(d.remaining(), 0);
+        return h;
+    }
     thrift::decoder d(std::span<const char>(file.data() + pos, file.size() - pos));
     auto h = pq::parse_page_header(d);
     header_size = d.position();
     return h;
 }
 
+// The size of the body of a page whose header says `compressed_page_size`.
+// In an encrypted file, the body is a CTR module, which the function
+// decrypts to check its size.
+uint64_t body_size(const std::string& file, uint64_t pos, int32_t compressed_page_size, const chunk_crypto* crypto) {
+    if (!crypto) {
+        return compressed_page_size;
+    }
+    BOOST_REQUIRE_GE(compressed_page_size, pq::ctr_module_overhead);
+    const auto plain = crypto->cipher.decrypt_ctr(view_of(std::string_view(file).substr(pos, compressed_page_size)));
+    BOOST_REQUIRE_EQUAL(plain.size_bytes(), compressed_page_size - pq::ctr_module_overhead);
+    return plain.size_bytes();
+}
+
 // Walks the pages of a chunk and checks them against the chunk's footer
 // entry. `rows` is the row count of the row group.
-std::vector<page_info> walk_chunk(const std::string& file, const pq::column_chunk& c, int64_t rows) {
+std::vector<page_info> walk_chunk(const std::string& file, const pq::column_chunk& c, int64_t rows, const chunk_crypto* crypto = nullptr) {
     const auto& md = c.meta_data;
     const uint64_t start = md.dictionary_page_offset.value_or(md.data_page_offset);
     const uint64_t end = start + md.total_compressed_size;
@@ -512,12 +610,17 @@ std::vector<page_info> walk_chunk(const std::string& file, const pq::column_chun
     auto encodings = std::set<pq::encoding>(md.encodings.begin(), md.encodings.end());
     if (md.dictionary_page_offset) {
         uint64_t hs;
-        auto h = parse_page_header_at(file, pos, hs);
+        auto h = parse_page_header_at(file, pos, hs, crypto, crypto ? pq::module_id{.type = pq::module_type::dictionary_page_header,
+                .row_group = crypto->row_group, .column = crypto->column} : pq::module_id{});
         BOOST_REQUIRE(h.type == pq::page_type::dictionary_page);
         BOOST_REQUIRE(h.dictionary_page);
         BOOST_REQUIRE(h.dictionary_page->enc == pq::encoding::plain);
         BOOST_REQUIRE(h.crc);
         BOOST_REQUIRE_EQUAL(uint32_t(*h.crc), crc32_of(std::string_view(file).substr(pos + hs, h.compressed_page_size)));
+        const auto body = body_size(file, pos + hs, h.compressed_page_size, crypto);
+        if (md.codec == pq::compression_codec::uncompressed) {
+            BOOST_REQUIRE_EQUAL(body, uint64_t(h.uncompressed_page_size));
+        }
         pos += hs + h.compressed_page_size;
         uncompressed += hs + h.uncompressed_page_size;
         BOOST_REQUIRE_EQUAL(pos, uint64_t(md.data_page_offset));
@@ -530,18 +633,21 @@ std::vector<page_info> walk_chunk(const std::string& file, const pq::column_chun
     bool uses_dictionary = false;
     while (pos < end) {
         uint64_t hs;
-        auto h = parse_page_header_at(file, pos, hs);
+        auto h = parse_page_header_at(file, pos, hs, crypto, crypto ? pq::module_id{.type = pq::module_type::data_page_header,
+                .row_group = crypto->row_group, .column = crypto->column, .page = uint32_t(pages.size())} : pq::module_id{});
         BOOST_REQUIRE(h.type == pq::page_type::data_page_v2);
         BOOST_REQUIRE(h.data_page_v2);
         BOOST_REQUIRE(h.crc);
+        // In an encrypted file, the CRC covers the CTR module.
         BOOST_REQUIRE_EQUAL(uint32_t(*h.crc), crc32_of(std::string_view(file).substr(pos + hs, h.compressed_page_size)));
         const auto& v2 = *h.data_page_v2;
         BOOST_REQUIRE(encodings.contains(v2.enc));
         uses_dictionary |= v2.enc == pq::encoding::rle_dictionary;
+        const auto body = body_size(file, pos + hs, h.compressed_page_size, crypto);
         if (!v2.is_compressed) {
-            BOOST_REQUIRE_EQUAL(h.compressed_page_size, h.uncompressed_page_size);
+            BOOST_REQUIRE_EQUAL(body, uint64_t(h.uncompressed_page_size));
         } else {
-            BOOST_REQUIRE_LT(h.compressed_page_size, h.uncompressed_page_size);
+            BOOST_REQUIRE_LT(body, uint64_t(h.uncompressed_page_size));
         }
         BOOST_REQUIRE_GT(v2.num_rows, 0);
         pages.push_back(page_info{.header = h, .offset = pos, .size = hs + h.compressed_page_size, .first_row = row});
@@ -574,7 +680,9 @@ struct layout {
 // Checks the layout invariants of writer.hh from the footer and the pages.
 layout check_layout(const written_file& f, const model& m, const pq::writer_config& cfg) {
     const auto& file = f.data;
-    const auto md = parse_footer(f);
+    std::optional<pq::file_cipher> cipher;
+    const auto md = parse_footer(f, &cipher);
+    BOOST_REQUIRE_EQUAL(cipher.has_value(), f.encryption.has_value());
     const auto order = f.order(m);
     const auto& cols = order.columns;
     std::vector<bool> included(m.schema.columns());
@@ -598,6 +706,10 @@ layout check_layout(const written_file& f, const model& m, const pq::writer_conf
     l.pages.resize(md.row_groups.size());
     uint64_t pos = pq::magic.size();
     int64_t row_base = 0;
+    // The AADs of the chunk of row group `rg` at position `k`.
+    auto crypto_of = [&] (size_t rg, size_t k) {
+        return cipher ? std::optional<chunk_crypto>(chunk_crypto{*cipher, uint32_t(rg), uint32_t(k)}) : std::nullopt;
+    };
     for (size_t rg = 0; rg < md.row_groups.size(); ++rg) {
         const auto& g = md.row_groups[rg];
         BOOST_REQUIRE_EQUAL(g.columns.size(), cols.size());
@@ -617,6 +729,7 @@ layout check_layout(const written_file& f, const model& m, const pq::writer_conf
             total_uncompressed += c.meta_data.total_uncompressed_size;
             total_compressed += c.meta_data.total_compressed_size;
             BOOST_REQUIRE_EQUAL(c.file_offset, 0);
+            BOOST_REQUIRE(c.crypto == (cipher ? std::optional(pq::column_crypto::footer_key) : std::nullopt));
             BOOST_REQUIRE(c.meta_data.codec == cfg.codec);
             BOOST_REQUIRE(c.meta_data.type == m.schema.get_column(cols[k]).type);
             if (c.offset_index_offset) {
@@ -636,7 +749,8 @@ layout check_layout(const written_file& f, const model& m, const pq::writer_conf
         for (size_t k : in_place) {
             const auto& c = g.columns[k];
             BOOST_REQUIRE_EQUAL(c.meta_data.dictionary_page_offset.value_or(c.meta_data.data_page_offset), int64_t(pos));
-            auto pages = walk_chunk(file, c, g.num_rows);
+            const auto crypto = crypto_of(rg, k);
+            auto pages = walk_chunk(file, c, g.num_rows, crypto ? &*crypto : nullptr);
             const auto& col = m.schema.get_column(cols[k]);
             for (const auto& p : pages) {
                 // Pages nest in page sets.
@@ -655,9 +769,16 @@ layout check_layout(const written_file& f, const model& m, const pq::writer_conf
         for (size_t k : in_place) {
             const auto& c = g.columns[k];
             BOOST_REQUIRE_EQUAL(*c.offset_index_offset, int64_t(pos));
-            thrift::decoder d(std::span<const char>(file.data() + pos, *c.offset_index_length));
+            std::string plain = file.substr(pos, *c.offset_index_length);
+            if (cipher) {
+                uint64_t size;
+                plain = decrypt_gcm_at(file, pos, *cipher, pq::module_id{.type = pq::module_type::offset_index, .row_group = uint32_t(rg),
+                        .column = uint32_t(k)}, size);
+                BOOST_REQUIRE_EQUAL(size, uint64_t(*c.offset_index_length));
+            }
+            thrift::decoder d(std::span<const char>(plain.data(), plain.size()));
             auto idx = pq::parse_offset_index(d);
-            BOOST_REQUIRE_EQUAL(d.position(), uint64_t(*c.offset_index_length));
+            BOOST_REQUIRE_EQUAL(d.remaining(), 0);
             const auto& pages = l.pages[rg][k];
             BOOST_REQUIRE_EQUAL(idx.page_locations.size(), pages.size());
             for (size_t i = 0; i < pages.size(); ++i) {
@@ -679,7 +800,9 @@ layout check_layout(const written_file& f, const model& m, const pq::writer_conf
             BOOST_REQUIRE(!c.meta_data.dictionary_page_offset);
             BOOST_REQUIRE_EQUAL(c.meta_data.num_values, g.num_rows);
             BOOST_REQUIRE_EQUAL(c.meta_data.stats->null_count.value_or(-1), g.num_rows);
-            auto pages = walk_chunk(file, c, g.num_rows);
+            // A late chunk has the ordinals of its own row group.
+            const auto crypto = crypto_of(rg, k);
+            auto pages = walk_chunk(file, c, g.num_rows, crypto ? &*crypto : nullptr);
             for (const auto& p : pages) {
                 BOOST_REQUIRE_LE(uint32_t(p.header.data_page_v2->num_values), cfg.max_page_values);
                 BOOST_REQUIRE_EQUAL(p.header.data_page_v2->num_nulls, p.header.data_page_v2->num_values);
@@ -695,7 +818,7 @@ layout check_layout(const written_file& f, const model& m, const pq::writer_conf
 
 // Arrow's page index reader returns the same OffsetIndexes, and none for late chunks.
 void check_page_index_with_arrow(const written_file& f, const layout& l) {
-    auto reader = open_with_arrow(f.data);
+    auto reader = open_with_arrow(f);
     auto page_index = reader->GetPageIndexReader();
     BOOST_REQUIRE(page_index);
     for (size_t rg = 0; rg < l.pages.size(); ++rg) {
@@ -963,6 +1086,63 @@ SEASTAR_THREAD_TEST_CASE(test_random_files_whole_units) {
     BOOST_REQUIRE_GT(f.stats.late_chunks, 0);
 }
 
+// Files with modular encryption, at every key length, with late chunks,
+// dictionary pages, and chunks of many pages. Arrow reads them with the
+// data key as the footer key, and the layout check decrypts every module
+// with the identity that its position gives it.
+SEASTAR_THREAD_TEST_CASE(test_random_files_encrypted) {
+    using codec = pq::compression_codec;
+    uint64_t seed = 31;
+    for (auto [key_length, c] : {std::pair(16, codec::uncompressed), std::pair(24, codec::snappy), std::pair(32, codec::zstd)}) {
+        BOOST_TEST_MESSAGE(fmt::format("key of {} bytes, codec {}", key_length, int(c)));
+        auto cfg = small_config(c);
+        cfg.encryption = pq::file_encryption{.key = pq::data_key::generate(key_length)};
+        if (key_length == 24) {
+            cfg.encryption->key_metadata = to_bytes("{\"keyMaterialType\":\"PKMT1\"}");
+        }
+        auto f = run_random(cfg, 4000, seed++, 2500);
+        BOOST_REQUIRE_GT(f.result.row_groups, 3);
+        BOOST_REQUIRE_GT(f.stats.late_chunks, 0);
+        BOOST_REQUIRE_GT(f.stats.dictionary_pages, 0);
+        // Chunks of many pages.
+        BOOST_REQUIRE_GT(f.stats.data_pages, 20 * f.result.row_groups);
+
+        // Arrow fails without the key, and with another one.
+        BOOST_REQUIRE_THROW(open_with_arrow(f.data), ::parquet::ParquetException);
+        const auto other = pq::data_key::generate(key_length);
+        BOOST_REQUIRE_THROW(open_with_arrow(f.data, &other), ::parquet::ParquetException);
+    }
+}
+
+// The writer fails cleanly where modular encryption runs out of ordinals.
+SEASTAR_THREAD_TEST_CASE(test_encryption_limits) {
+    pq::schema s;
+    const auto c = s.add_column(pq::schema::root, "c", repetition_type::optional, physical_type::int32);
+    auto write = [&] (pq::writer_config cfg, size_t rows) {
+        memory_data_sink_buffers bufs;
+        sstables::file_writer fw(data_sink(std::make_unique<memory_data_sink>(bufs)));
+        auto close = defer([&] () noexcept { fw.close(); });
+        pq::writer w(fw, s, cfg);
+        for (size_t row = 0; row < rows; ++row) {
+            w.append(c, int32_t(row));
+            w.end_row();
+        }
+        w.finish();
+    };
+    auto cfg = small_config();
+    cfg.encryption = pq::file_encryption{.key = pq::data_key::generate(16)};
+    cfg.max_page_set_rows = 1;
+    cfg.min_page_size = 0;
+    // One row per page: 32768 pages fit in a chunk, and 32769 do not.
+    cfg.row_group_size = 1 << 30;
+    write(cfg, 32768);
+    BOOST_REQUIRE_THROW(write(cfg, 32769), pq::encryption_limit_exceeded);
+    // One row per row group: 32768 row groups fit, and 32769 do not.
+    cfg.max_row_group_rows = 1;
+    write(cfg, 32768);
+    BOOST_REQUIRE_THROW(write(cfg, 32769), pq::encryption_limit_exceeded);
+}
+
 // Each unit (top-level field) enters the file in the row group in which
 // one of its leaves first has content. Units that enter in the same row
 // group are in declaration order. Leaves are in declaration order within
@@ -1011,7 +1191,7 @@ SEASTAR_THREAD_TEST_CASE(test_activation_order) {
 
     auto names = [] (const written_file& f) {
         std::vector<std::string> r;
-        auto reader = open_with_arrow(f.data);
+        auto reader = open_with_arrow(f);
         for (int i = 0; i < reader->metadata()->num_columns(); ++i) {
             r.push_back(reader->metadata()->schema()->Column(i)->path()->ToDotString());
         }

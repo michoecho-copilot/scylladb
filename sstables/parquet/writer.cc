@@ -67,7 +67,7 @@ struct chunk_record {
     uint16_t encodings = 0;
 };
 
-column_chunk to_column_chunk(const chunk_record& r, physical_type type, compression_codec codec) {
+column_chunk to_column_chunk(const chunk_record& r, physical_type type, compression_codec codec, bool encrypted) {
     column_chunk c{
         .meta_data = column_metadata{
             .type = type,
@@ -91,6 +91,9 @@ column_chunk to_column_chunk(const chunk_record& r, physical_type type, compress
         c.offset_index_offset = int64_t(r.offset_index_offset);
         c.offset_index_length = int32_t(r.offset_index_length);
     }
+    if (encrypted) {
+        c.crypto = column_crypto::footer_key;
+    }
     return c;
 }
 
@@ -112,16 +115,26 @@ struct written_page {
 };
 
 // A data page as pieces to be written in order: the header, the repetition
-// levels, the definition levels, and the values. Some may be empty.
+// levels, the definition levels, and the values. Some may be empty. In an
+// encrypted file, the header is the plaintext, which the caller encrypts
+// once the ordinals of the page are known, and the body is one CTR module,
+// in the second piece. The sizes are those in the file, with the header
+// encrypted.
 struct page_pieces {
     std::array<bytes_ostream, 4> pieces;
     written_page sizes;
 };
 
+// The size in the file of a page header whose plaintext has `size` bytes.
+uint64_t header_size_in_file(uint64_t size, const file_cipher* cipher) noexcept {
+    return size + (cipher ? gcm_module_overhead : 0);
+}
+
 // Consumes the levels and the values of `p`, which the pieces take over
 // without a copy. Only one of the values and their compressed form is
-// left when it returns.
-page_pieces write_data_page(data_page& p, page_compressor& compressor, column_id column) {
+// left when it returns. With `cipher`, the body is encrypted. Then the
+// body exists twice for a moment: as plaintext and as ciphertext.
+page_pieces write_data_page(data_page& p, page_compressor& compressor, column_id column, const file_cipher* cipher) {
     bytes_ostream compressed;
     bool is_compressed = false;
     if (compressor.codec() != compression_codec::uncompressed && !p.values.empty()) {
@@ -131,14 +144,26 @@ page_pieces write_data_page(data_page& p, page_compressor& compressor, column_id
     bytes_ostream& stored = is_compressed ? compressed : p.values;
     const uint64_t levels_size = p.rep.size() + p.def.size();
     const uint64_t uncompressed = levels_size + p.values.size();
-    const uint64_t size = levels_size + stored.size();
-    if (uncompressed > max_int32 || p.num_values > max_int32) {
+    const int32_t rep_size = p.rep.size();
+    const int32_t def_size = p.def.size();
+    bytes_ostream body;
+    if (cipher) {
+        cipher->encrypt_ctr({&p.rep, &p.def, &stored}, body);
+        p.rep = {};
+        p.def = {};
+        p.values = {};
+        compressed = {};
+    }
+    const uint64_t size = cipher ? body.size() : levels_size + stored.size();
+    if (uncompressed > max_int32 || size > max_int32 || p.num_values > max_int32) {
         bad_use(seastar::format("a page of {} bytes and {} values", uncompressed, p.num_values));
     }
+    // With encryption, the CRC covers the CTR module, as in Arrow and parquet-java.
     uint32_t crc = crc32_utils::init_checksum();
     crc = crc32_of(crc, p.rep);
     crc = crc32_of(crc, p.def);
     crc = crc32_of(crc, stored);
+    crc = crc32_of(crc, body);
     page_header h{
         .type = page_type::data_page_v2,
         .uncompressed_page_size = int32_t(uncompressed),
@@ -149,30 +174,40 @@ page_pieces write_data_page(data_page& p, page_compressor& compressor, column_id
             .num_nulls = int32_t(p.num_nulls),
             .num_rows = int32_t(p.num_rows),
             .enc = p.enc,
-            .definition_levels_byte_length = int32_t(p.def.size()),
-            .repetition_levels_byte_length = int32_t(p.rep.size()),
+            .definition_levels_byte_length = def_size,
+            .repetition_levels_byte_length = rep_size,
             .is_compressed = is_compressed,
         },
     };
     page_pieces r;
     write_page_header(h, r.pieces[0]);
-    const uint64_t header_size = r.pieces[0].size();
+    const uint64_t header_size = header_size_in_file(r.pieces[0].size(), cipher);
     r.sizes = {header_size + size, header_size + uncompressed};
-    r.pieces[1] = std::move(p.rep);
-    r.pieces[2] = std::move(p.def);
-    r.pieces[3] = std::move(stored);
+    if (cipher) {
+        r.pieces[1] = std::move(body);
+    } else {
+        r.pieces[1] = std::move(p.rep);
+        r.pieces[2] = std::move(p.def);
+        r.pieces[3] = std::move(stored);
+    }
     return r;
 }
 
 // A dictionary page has no flag for an uncompressed body, so it is always
-// compressed with the file's compression codec.
-written_page write_dictionary_page(const bytes_ostream& body, uint32_t num_values, page_compressor& compressor, column_id column, bytes_ostream& out) {
+// compressed with the file's compression codec. With `cipher`, the header
+// is encrypted as module `header`, and the body as a CTR module.
+written_page write_dictionary_page(const bytes_ostream& body, uint32_t num_values, page_compressor& compressor, column_id column, bytes_ostream& out,
+        const file_cipher* cipher, const module_id& header) {
     bytes_ostream compressed;
     const bool is_compressed = compressor.codec() != compression_codec::uncompressed;
     if (is_compressed) {
         compressor.compress(column, body, compressed).get();
     }
-    const bytes_ostream& stored = is_compressed ? compressed : body;
+    bytes_ostream encrypted;
+    if (cipher) {
+        cipher->encrypt_ctr({is_compressed ? &compressed : &body}, encrypted);
+    }
+    const bytes_ostream& stored = cipher ? encrypted : is_compressed ? compressed : body;
     if (body.size() > max_int32 || stored.size() > max_int32) {
         bad_use(seastar::format("a dictionary page of {} bytes", body.size()));
     }
@@ -184,11 +219,50 @@ written_page write_dictionary_page(const bytes_ostream& body, uint32_t num_value
         .dictionary_page = dictionary_page_header{.num_values = int32_t(num_values), .enc = encoding::plain},
     };
     const uint64_t start = out.size();
-    write_page_header(h, out);
+    if (cipher) {
+        bytes_ostream plain;
+        write_page_header(h, plain);
+        cipher->encrypt_gcm(header, plain, out);
+    } else {
+        write_page_header(h, out);
+    }
     const uint64_t header_size = out.size() - start;
     out.append(stored);
     return {header_size + stored.size(), header_size + body.size()};
 }
+
+// Reads a list of buffers in order, a range of bytes at a time.
+class piece_reader {
+    const utils::chunked_vector<bytes_ostream>& _pieces;
+    size_t _next_piece = 0;
+    bytes_ostream::fragment_iterator _it;
+    bytes_ostream::fragment_iterator _end;
+    bytes_view _frag;
+public:
+    explicit piece_reader(const utils::chunked_vector<bytes_ostream>& pieces) noexcept : _pieces(pieces) {}
+
+    // Passes the next `n` bytes to `consume`, a fragment at a time.
+    template <typename Consume>
+    void read(uint64_t n, Consume&& consume) {
+        while (n) {
+            while (_frag.empty()) {
+                if (_it != _end) {
+                    _frag = *_it++;
+                } else if (_next_piece < _pieces.size()) {
+                    auto frags = _pieces[_next_piece++].fragments();
+                    _it = frags.begin();
+                    _end = frags.end();
+                } else {
+                    bad_use("reading past the end of the buffered pages");
+                }
+            }
+            const size_t k = std::min<uint64_t>(n, _frag.size());
+            consume(_frag.substr(0, k));
+            _frag.remove_prefix(k);
+            n -= k;
+        }
+    }
+};
 
 } // anonymous namespace
 
@@ -211,13 +285,21 @@ protected:
     uint64_t _page_levels = 0;
     uint64_t _page_nulls = 0;
     uint64_t _page_raw = 0;
-    // The data pages of the current chunk, as pieces to be written in
-    // order, and their locations relative to the first data page.
+    // The data pages of the current chunk: the bodies, and the plaintext
+    // of the headers, each as pieces to be read in order, and their
+    // locations relative to the first data page. The headers are kept apart,
+    // because in an encrypted file they are encrypted only in
+    // write_chunk(), when the ordinals of the chunk are final. Their size in
+    // the file is known before: encryption adds a fixed overhead.
     utils::chunked_vector<bytes_ostream> _pages;
+    utils::chunked_vector<bytes_ostream> _headers;
     uint64_t _pages_size = 0;
     struct page_entry {
         uint64_t offset;
+        // The size in the file, header included.
         int32_t size;
+        // The size of the plaintext of the header.
+        uint32_t header_size;
         int64_t first_row;
     };
     utils::chunked_vector<page_entry> _page_index;
@@ -245,16 +327,21 @@ protected:
     // resets the dictionary for the next chunk. Returns its sizes.
     virtual std::optional<written_page> write_dictionary(bytes_ostream& out) = 0;
 
-    // Appends a piece of a page to the chunk. A large piece is moved, which
+    // The module of the chunk in the current row group, in an encrypted file.
+    module_id module(module_type t, uint32_t page = 0) const {
+        return _w.module(t, _w._row_groups.size(), _id, page);
+    }
+
+    // Appends a piece of a page to `pieces`. A large piece is moved, which
     // saves a copy of a page that large values make large. A smaller one is
     // copied to the end of the last piece, so that small pages share buffers.
     // Either way a page exists in at most two copies at a time.
-    void add_piece(bytes_ostream&& b) {
+    static void add_piece(utils::chunked_vector<bytes_ostream>& pieces, bytes_ostream&& b) {
         if (b.empty()) {
             return;
         }
-        if (!_pages.empty() && b.size() < bytes_ostream::max_chunk_size()) {
-            _pages.back().append(b);
+        if (!pieces.empty() && b.size() < bytes_ostream::max_chunk_size()) {
+            pieces.back().append(b);
             return;
         }
         // The last buffer of a large piece may be mostly empty, so its bytes
@@ -265,16 +352,16 @@ protected:
             last = frag;
         }
         if (last.size() == b.size() || last.size() >= bytes_ostream::max_chunk_size()) {
-            _pages.push_back(std::move(b));
+            pieces.push_back(std::move(b));
             return;
         }
         bytes_ostream tail;
         tail.reserve(last.size());
         tail.write(last);
-        _pages.push_back(std::move(b));
-        _pages.push_back(std::move(tail));
+        pieces.push_back(std::move(b));
+        pieces.push_back(std::move(tail));
         // Once both are in place, so that an exception leaves the whole piece.
-        _pages[_pages.size() - 2].remove_suffix(last.size());
+        pieces[pieces.size() - 2].remove_suffix(last.size());
     }
 
     void add_raw(uint64_t raw) noexcept {
@@ -396,12 +483,15 @@ public:
                     _w._cfg.max_data_page_size));
         }
         const uint64_t offset = _pages_size;
-        auto [pieces, written] = write_data_page(p, *_w._compressor, _id);
-        for (auto& piece : pieces) {
-            add_piece(std::move(piece));
+        auto [pieces, written] = write_data_page(p, *_w._compressor, _id, _w.cipher());
+        const uint32_t header_size = pieces[0].size();
+        add_piece(_headers, std::move(pieces[0]));
+        for (size_t i = 1; i < pieces.size(); ++i) {
+            add_piece(_pages, std::move(pieces[i]));
         }
         _pages_size += written.size;
-        _page_index.push_back(page_entry{.offset = offset, .size = int32_t(written.size), .first_row = int64_t(_page_first_row)});
+        _page_index.push_back(page_entry{.offset = offset, .size = int32_t(written.size), .header_size = header_size,
+                .first_row = int64_t(_page_first_row)});
         _chunk.num_values += _page_levels;
         _chunk.null_count += _page_nulls;
         _chunk.uncompressed_size += written.uncompressed_size;
@@ -419,7 +509,8 @@ public:
     }
 
     // Writes the chunk of the current row group to the file. The last page
-    // must have been flushed.
+    // must have been flushed. In an encrypted file, this encrypts the page
+    // headers, with the final ordinals.
     void write_chunk() {
         _chunk.start = _w._out.offset();
         bytes_ostream dict;
@@ -434,8 +525,23 @@ public:
             ++_w._stats.dictionary_pages;
         }
         _data_start = _w._out.offset();
-        for (const auto& piece : _pages) {
-            _w.write(piece);
+        const file_cipher* cipher = _w.cipher();
+        piece_reader headers(_headers);
+        piece_reader bodies(_pages);
+        for (uint32_t j = 0; j < _page_index.size(); ++j) {
+            const auto& e = _page_index[j];
+            bytes_ostream header;
+            headers.read(e.header_size, [&] (bytes_view frag) { header.write(frag); });
+            if (cipher) {
+                bytes_ostream encrypted;
+                cipher->encrypt_gcm(module(module_type::data_page_header, j), header, encrypted);
+                header = std::move(encrypted);
+            }
+            _w.write(header);
+            bodies.read(e.size - header.size(), [&] (bytes_view frag) {
+                _w._out.write(frag);
+                seastar::thread::maybe_yield();
+            });
         }
         if (_w._out.offset() - _data_start != _pages_size) {
             on_internal_error(writer_logger, seastar::format("Parquet writer: the pages of a chunk take {} bytes, expected {}",
@@ -458,6 +564,11 @@ public:
         }
         bytes_ostream out;
         parquet::write_offset_index(idx, out);
+        if (const auto* cipher = _w.cipher()) {
+            bytes_ostream encrypted;
+            cipher->encrypt_gcm(module(module_type::offset_index), out, encrypted);
+            out = std::move(encrypted);
+        }
         _chunk.offset_index_offset = _w._out.offset();
         _chunk.offset_index_length = out.size();
         _w.write(out);
@@ -465,6 +576,7 @@ public:
         _w._footer_memory += sizeof(chunk_record);
         _chunk = {};
         _pages.clear();
+        _headers.clear();
         _pages_size = 0;
         _page_index.clear();
         _rows = 0;
@@ -611,7 +723,9 @@ protected:
             if (_dict_used) {
                 bytes_ostream body;
                 _dict->write_page(body);
-                r = write_dictionary_page(body, _dict->size(), *_w._compressor, _id, out);
+                const auto* cipher = _w.cipher();
+                r = write_dictionary_page(body, _dict->size(), *_w._compressor, _id, out, cipher,
+                        cipher ? module(module_type::dictionary_page_header) : module_id{module_type::dictionary_page_header});
             }
             start_dictionary();
         }
@@ -670,6 +784,11 @@ writer::writer(sstables::file_writer& out, schema s, writer_config cfg, std::uni
     _cfg.page_set_size = std::min(_cfg.page_set_size, writer_config::max_page_size);
     _cfg.min_page_size = std::min(_cfg.min_page_size, writer_config::max_page_size);
     _cfg.dictionary_page_limit = std::min(_cfg.dictionary_page_limit, writer_config::max_dictionary_page_limit);
+    if (_cfg.encryption) {
+        // Modular encryption binds each chunk to its column ordinal.
+        _cfg.whole_units = true;
+        _cipher.emplace(_cfg.encryption->key);
+    }
     const auto order = _schema.columns_in_schema_order();
     for (uint32_t i = 0; i < order.size(); ++i) {
         _schema_position[order[i]] = i;
@@ -839,14 +958,36 @@ void writer::write(const bytes_ostream& b) {
     }
 }
 
+std::string_view writer::file_magic() const noexcept {
+    return _cipher ? encrypted_magic : magic;
+}
+
 void writer::write_magic() {
     if (!_magic_written) {
         if (_out.offset() != 0) {
             bad_use("the file_writer is not at the start of the file");
         }
-        _out.write(magic.data(), magic.size());
+        const auto m = file_magic();
+        _out.write(m.data(), m.size());
         _magic_written = true;
     }
+}
+
+module_id writer::module(module_type t, uint32_t row_group, column_id c, uint32_t page) const {
+    const auto column = ordinal(c);
+    if (!column) {
+        bad_use(seastar::format("column {} has no ordinal", fmt::join(_schema.path(c), ".")));
+    }
+    auto check = [] (uint64_t v, std::string_view what) {
+        if (v > max_module_ordinal) {
+            throw encryption_limit_exceeded(seastar::format("Parquet writer: an encrypted file cannot have more than {} {}",
+                    uint64_t(max_module_ordinal) + 1, what));
+        }
+    };
+    check(row_group, "row groups");
+    check(*column, "leaf columns");
+    check(page, "data pages in a column chunk");
+    return module_id{.type = t, .row_group = row_group, .column = *column, .page = page};
 }
 
 uint64_t writer::flushed_size() const noexcept {
@@ -1000,15 +1141,18 @@ void writer::report_memory_usage() noexcept {
 
 // An all-null chunk, for a column that got its first entry after the row
 // group. Pages hold at most max_page_values rows. Any row boundary is a
-// valid page boundary, because each null row is a single entry.
-void writer::write_late_chunk(column_writer& cw, uint64_t rows) {
+// valid page boundary, because each null row is a single entry. In an
+// encrypted file, the page headers have the ordinals of row group `rg`.
+void writer::write_late_chunk(column_writer& cw, uint32_t rg, uint64_t rows) {
     const auto& col = cw.col();
     if (col.max_def == 0) {
         bad_use("a required column has no entries");
     }
     chunk_record r{.start = _out.offset(), .num_values = rows, .null_count = rows,
             .encodings = uint16_t(encoding_bit(encoding::rle) | encoding_bit(encoding::plain))};
-    for (uint64_t left = rows; left;) {
+    const file_cipher* c = cipher();
+    uint32_t page = 0;
+    for (uint64_t left = rows; left; ++page) {
         const uint64_t n = std::min<uint64_t>(left, _cfg.max_page_values);
         data_page p{.num_values = n, .num_nulls = n, .num_rows = n};
         if (col.max_rep) {
@@ -1019,8 +1163,13 @@ void writer::write_late_chunk(column_writer& cw, uint64_t rows) {
         rle_bp_encoder def(level_bit_width(col.max_def));
         def.append_run(0, n);
         p.def = def.finish();
-        auto [pieces, written] = write_data_page(p, *_compressor, cw.id());
+        auto [pieces, written] = write_data_page(p, *_compressor, cw.id(), c);
         r.uncompressed_size += written.uncompressed_size;
+        if (c) {
+            bytes_ostream header;
+            c->encrypt_gcm(module(module_type::data_page_header, rg, cw.id(), page), pieces[0], header);
+            pieces[0] = std::move(header);
+        }
         for (const auto& piece : pieces) {
             write(piece);
         }
@@ -1031,6 +1180,48 @@ void writer::write_late_chunk(column_writer& cw, uint64_t rows) {
     cw.late.push_back(r);
     _footer_memory += sizeof(chunk_record);
     ++_stats.late_chunks;
+}
+
+// The FileCryptoMetaData, then the FileMetaData in one GCM module. The
+// module starts with its length, so the footer is serialized twice: once
+// to measure it, and once to encrypt it. So it is never held in memory as
+// a whole. `source` returns the same row groups both times.
+footer_info writer::write_encrypted_footer(const file_metadata& md, const row_group_source& source) {
+    footer_info info{.size = 0, .crc32 = crc32_utils::init_checksum()};
+    auto emit = [&] (bytes_ostream& b) {
+        info.crc32 = crc32_of(info.crc32, b);
+        info.size += b.size();
+        write(b);
+        b.clear();
+    };
+    file_crypto_metadata crypto{
+        .algorithm = encryption_algorithm{
+            .k = encryption_algorithm::kind::aes_gcm_ctr_v1,
+            .aad_file_unique = sstring(reinterpret_cast<const char*>(_cipher->aad_file_unique().data()), _cipher->aad_file_unique().size()),
+        },
+    };
+    if (const auto& km = _cfg.encryption->key_metadata; !km.empty()) {
+        crypto.key_metadata = sstring(reinterpret_cast<const char*>(km.data()), km.size());
+    }
+    bytes_ostream out;
+    write_file_crypto_metadata(crypto, out);
+    emit(out);
+    uint64_t plaintext_size = 0;
+    serialize_file_metadata_in_pieces(md, _row_groups.size(), source, [&] (bytes_ostream& piece) {
+        plaintext_size += piece.size();
+        piece.clear();
+    });
+    gcm_module_encryptor encryptor(*_cipher, module_id{.type = module_type::footer}, plaintext_size, out);
+    serialize_file_metadata_in_pieces(md, _row_groups.size(), source, [&] (bytes_ostream& piece) {
+        for (bytes_view frag : piece.fragments()) {
+            encryptor.update(frag, out);
+        }
+        piece.clear();
+        emit(out);
+    });
+    encryptor.finish(out);
+    emit(out);
+    return info;
 }
 
 writer_result writer::finish(std::vector<key_value> key_value_metadata) {
@@ -1077,7 +1268,7 @@ writer_result writer::finish(std::vector<key_value> key_value_metadata) {
     for (column_id c : order) {
         auto& cw = state(c);
         for (uint32_t rg = 0; rg < cw.first_row_group; ++rg) {
-            write_late_chunk(cw, _row_groups[rg].num_rows);
+            write_late_chunk(cw, rg, _row_groups[rg].num_rows);
             seastar::thread::maybe_yield();
         }
     }
@@ -1097,7 +1288,7 @@ writer_result writer::finish(std::vector<key_value> key_value_metadata) {
         for (column_id c : order) {
             const auto& cw = *_columns[c];
             const auto& r = i < cw.first_row_group ? cw.late[i] : cw.chunks[i - cw.first_row_group];
-            rg.columns.push_back(to_column_chunk(r, cw.col().type, codec));
+            rg.columns.push_back(to_column_chunk(r, cw.col().type, codec, _cipher.has_value()));
             rg.total_byte_size += r.uncompressed_size;
             compressed += r.compressed_size;
             seastar::thread::maybe_yield();
@@ -1108,7 +1299,7 @@ writer_result writer::finish(std::vector<key_value> key_value_metadata) {
         }
         return rg;
     };
-    const auto footer = write_file_metadata(md, _row_groups.size(), source, _out);
+    const auto footer = _cipher ? write_encrypted_footer(md, source) : write_file_metadata(md, _row_groups.size(), source, _out);
     if (footer.size > std::numeric_limits<uint32_t>::max()) {
         // Large data can cause it, so it is not an internal error.
         throw footer_too_large(seastar::format("Parquet writer: a footer of {} bytes in {} row groups, more than the limit of {} bytes",
@@ -1116,7 +1307,8 @@ writer_result writer::finish(std::vector<key_value> key_value_metadata) {
     }
     const uint32_t length = footer.size;
     _out.write(reinterpret_cast<const char*>(&length), sizeof(length));
-    _out.write(magic.data(), magic.size());
+    const auto m = file_magic();
+    _out.write(m.data(), m.size());
     return writer_result{
         .file_size = _out.offset(),
         .rows = rows(),
