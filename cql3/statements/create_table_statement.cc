@@ -30,6 +30,7 @@
 #include "types/user.hh"
 #include "gms/feature_service.hh"
 #include "service/migration_manager.hh"
+#include "db/cluster_config_manager.hh"
 #include "service/storage_proxy.hh"
 #include "compaction/time_window_compaction_strategy.hh"
 #include "db/tags/extension.hh"
@@ -96,8 +97,19 @@ create_table_statement::prepare_schema_mutations(query_processor& qp, const quer
         warnings.emplace_back(std::move(*warning));
     }
 
+    // The table-scope cluster config properties apply to the new table, so
+    // the validation of the table takes them into account.
+    std::vector<db::pending_config_change> config_changes;
+    if (_properties && _properties->has_table_config_properties(qp.db().features())) {
+        for (auto& [name, value] : _properties->get_config_updates(qp.db().features())) {
+            if (value) {
+                config_changes.push_back(db::pending_config_change{
+                    .config_name = name, .keyspace_name = keyspace(), .table_name = column_family(), .value = std::move(value)});
+            }
+        }
+    }
     try {
-        m = co_await service::prepare_new_column_family_announcement(qp.proxy(), get_cf_meta_data(qp.db()), ts);
+        m = co_await service::prepare_new_column_family_announcement(qp.proxy(), get_cf_meta_data(qp.db()), ts, std::move(config_changes));
     } catch (const exceptions::already_exists_exception& e) {
         if (!_if_not_exists) {
             co_return coroutine::exception(std::current_exception());

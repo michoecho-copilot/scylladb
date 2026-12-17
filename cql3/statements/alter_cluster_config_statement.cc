@@ -26,6 +26,7 @@
 #include "locator/topology.hh"
 #include "schema/schema_builder.hh"
 #include "service/migration_manager.hh"
+#include "db/cluster_config_manager.hh"
 #include "service/client_state.hh"
 #include "service/query_state.hh"
 #include "service/storage_proxy.hh"
@@ -183,6 +184,9 @@ future<std::tuple<::shared_ptr<schema_altering_statement::event_t>, cql3::cql_wa
 alter_cluster_config_statement::prepare_schema_mutations(query_processor& qp, service::query_state& state, const query_options&, service::group0_batch& mc) const {
     validate_cluster_option(qp, _scope, _config_name, _value);
     validate_scope_target_exists(qp, _scope, _dc_name, _rack_name, _node_uuid);
+    if (_scope == scope::cluster) {
+        co_await service::validate_parquet_encryption_config_changes(qp.proxy(), {db::pending_config_change{.config_name = _config_name, .value = _value}});
+    }
 
     mc.add_mutations(co_await make_mutations(qp, state, mc.write_timestamp()));
 

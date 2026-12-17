@@ -717,6 +717,59 @@ bool sstables_manager::table_uses_parquet(const schema& s) const {
     return value.value_or(_config.test_sstable_data_format_default) == "parquet";
 }
 
+void sstables_manager::validate_parquet_encryption(const schema& s) const {
+    validate_parquet_encryption(s, {});
+}
+
+void sstables_manager::validate_parquet_encryption(const schema& s, const std::vector<db::pending_config_change>& changes) const {
+    if (auto problem = parquet_encryption_problem(s, changes)) {
+        throw exceptions::configuration_exception(std::move(*problem));
+    }
+}
+
+void sstables_manager::validate_parquet_encryption_change(const schema& old_s, const schema& s, const std::vector<db::pending_config_change>& changes) const {
+    if (auto problem = parquet_encryption_problem(s, changes); problem && !parquet_encryption_problem(old_s, {})) {
+        throw exceptions::configuration_exception(std::move(*problem));
+    }
+}
+
+std::optional<sstring> sstables_manager::parquet_encryption_problem(const schema& s, std::span<const db::pending_config_change> changes) const {
+    namespace name = db::cluster_config_registry::option_name;
+    if (!_cluster_config_manager || !may_use_parquet(s)) {
+        return std::nullopt;
+    }
+    // See table_uses_parquet().
+    const auto* format = db::cluster_config_registry::find(name::sstable_data_format);
+    if (!format || !db::cluster_config_registry::is_supported(*format, _features)) {
+        return std::nullopt;
+    }
+    const auto ctx = table_lookup_context(s);
+    if (_cluster_config_manager->resolve_config(name::sstable_data_format, ctx, changes).value_or(_config.test_sstable_data_format_default) != "parquet") {
+        return std::nullopt;
+    }
+    if (_cluster_config_manager->resolve_config(name::parquet_encryption, ctx, changes).value_or("modular") != "modular") {
+        return std::nullopt;
+    }
+    if (std::ranges::none_of(_file_io_extensions, [&s] (const file_io_extension* ext) { return ext->encrypts_parquet_data_file(s); })) {
+        return std::nullopt;
+    }
+    uint64_t leaves;
+    try {
+        leaves = parquet::declared_leaves(s);
+    } catch (const std::invalid_argument&) {
+        // The writer rejects the table anyway.
+        return std::nullopt;
+    }
+    const uint64_t max_leaves = parquet::encrypted_file_limits{}.leaves;
+    if (leaves <= max_leaves) {
+        return std::nullopt;
+    }
+    const auto& table = s.is_view() ? s.view_info()->base_name() : s.cf_name();
+    return seastar::format("Table {}.{} would store {} leaf columns in an encrypted Parquet Data file, but Parquet modular encryption "
+            "allows at most {}. Set parquet_encryption of table {}.{} to 'file', or its sstable_data_format to 'native'",
+            s.ks_name(), s.cf_name(), leaves, max_leaves, s.ks_name(), table);
+}
+
 void sstables_manager::plug_cluster_config_manager(const db::cluster_config_manager& ccm) noexcept {
     _cluster_config_manager = &ccm;
 }

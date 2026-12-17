@@ -43,6 +43,7 @@ class gossiper;
 
 namespace db {
 class system_keyspace;
+struct pending_config_change;
 }
 
 namespace replica {
@@ -220,8 +221,16 @@ utils::chunked_vector<mutation> prepare_new_keyspace_announcement(replica::datab
 // with identical timestamps, which can prevent an undeeded schema exchange
 future<utils::chunked_vector<mutation>> prepare_column_family_update_announcement(storage_proxy& sp,
         schema_ptr cfm, std::vector<view_ptr> view_updates, api::timestamp_type ts);
+// The same, for a statement that also makes the table-scope cluster config changes
+// `config_changes`, against which the new schema is validated.
+future<utils::chunked_vector<mutation>> prepare_column_family_update_announcement(storage_proxy& sp,
+        schema_ptr cfm, std::vector<view_ptr> view_updates, api::timestamp_type ts, std::vector<db::pending_config_change> config_changes);
 
 future<utils::chunked_vector<mutation>> prepare_new_column_family_announcement(storage_proxy& sp, schema_ptr cfm, api::timestamp_type timestamp);
+// The same, for a statement that also makes the table-scope cluster config changes
+// `config_changes`, against which the new schema is validated.
+future<utils::chunked_vector<mutation>> prepare_new_column_family_announcement(storage_proxy& sp, schema_ptr cfm, api::timestamp_type timestamp,
+        std::vector<db::pending_config_change> config_changes);
 // The ksm parameter can describe a keyspace that hasn't been created yet.
 // This function allows announcing a new keyspace together with its tables at once.
 future<> prepare_new_column_family_announcement(utils::chunked_vector<mutation>& mutations,
@@ -229,6 +238,12 @@ future<> prepare_new_column_family_announcement(utils::chunked_vector<mutation>&
 // Announce multiple tables in one operation
 future<> prepare_new_column_families_announcement(utils::chunked_vector<mutation>& mutations,
         storage_proxy& sp, const keyspace_metadata& ksm, std::vector<schema_ptr> cfms, api::timestamp_type timestamp);
+
+// Validates the cluster config changes that a statement is about to make, for every
+// table that they affect, against the limits of Parquet modular encryption (see
+// sstables_manager::validate_parquet_encryption()). Only changes of
+// `sstable_data_format` and `parquet_encryption` matter.
+future<> validate_parquet_encryption_config_changes(storage_proxy& sp, std::vector<db::pending_config_change> changes);
 
 future<utils::chunked_vector<mutation>> prepare_new_type_announcement(storage_proxy& sp, user_type new_type, api::timestamp_type ts);
 

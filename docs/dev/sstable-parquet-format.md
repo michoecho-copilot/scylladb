@@ -922,7 +922,13 @@ ordinals. The writer keeps a file within the limits
   sstable (`sstable_writer_config::end_near_format_limits`). The last
   quarter leaves room for the partition in progress: 8192 row groups of up
   to 64 MiB, or about 2^29 pages. Large partitions are not split.
-- A schema with more than 32767 leaves fails when the writer is created. A
+- A schema with more than 32767 leaves fails when the writer is created.
+  So a statement that would make such a table use modular encryption is
+  rejected: a new table, a schema change, turning encryption on, and a
+  change of `parquet_encryption` or `sstable_data_format` at any scope
+  (`sstables_manager::validate_parquet_encryption()`). A table can still
+  get past the limit when the node's user encryption (`user_info_encryption`
+  in `scylla.yaml`) is turned on. A
   file that would need more than 32768 row groups, or more than 2^32 - 1
   encryptions, fails the write. This happens in memtable flush, streaming,
   and repair, which write one sstable from their whole input, and in

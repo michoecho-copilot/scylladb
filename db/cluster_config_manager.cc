@@ -630,6 +630,40 @@ std::optional<sstring> cluster_config_manager::resolve_config(std::string_view c
     return get_cluster_config(config_name);
 }
 
+std::optional<sstring> cluster_config_manager::resolve_config(std::string_view config_name, const lookup_context& ctx,
+        std::span<const pending_config_change> changes) const {
+    if (ctx.dc_name || ctx.rack_name || ctx.node_uuid) {
+        utils::on_internal_error(format("cluster config lookup context for '{}' with pending changes is not table-oriented", config_name));
+    }
+    // The change of `config_name` at the scope that `keyspace` and `table` address.
+    auto change_at = [&] (const std::optional<sstring>& keyspace, const std::optional<sstring>& table) -> const pending_config_change* {
+        for (const auto& c : changes) {
+            if (c.config_name == config_name && c.keyspace_name == keyspace && c.table_name == table) {
+                return &c;
+            }
+        }
+        return nullptr;
+    };
+    // The value of one scope: the change, or else the stored value.
+    auto at_scope = [&] (const std::optional<sstring>& keyspace, const std::optional<sstring>& table, auto stored) -> std::optional<sstring> {
+        if (const auto* c = change_at(keyspace, table)) {
+            return c->value;
+        }
+        return stored();
+    };
+    if (ctx.keyspace_name) {
+        if (ctx.table_name) {
+            if (auto value = at_scope(ctx.keyspace_name, ctx.table_name, [&] { return get_table_config(*ctx.keyspace_name, *ctx.table_name, config_name); })) {
+                return value;
+            }
+        }
+        if (auto value = at_scope(ctx.keyspace_name, std::nullopt, [&] { return get_keyspace_config(*ctx.keyspace_name, config_name); })) {
+            return value;
+        }
+    }
+    return at_scope(std::nullopt, std::nullopt, [&] { return get_cluster_config(config_name); });
+}
+
 namespace {
 
 // A db_config option's effective value lives in db::config, and its fallback when no scope

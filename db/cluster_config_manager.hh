@@ -10,6 +10,7 @@
 
 #include <functional>
 #include <optional>
+#include <span>
 #include <string_view>
 #include <tuple>
 #include <cstdint>
@@ -47,6 +48,16 @@ namespace cluster_config_registry {
 struct option;
 }
 
+// A change of a table-oriented cluster config option that a statement is about to make,
+// at the cluster scope (no keyspace), the keyspace scope (a keyspace), or the table scope
+// (a keyspace and a table). A value of nullopt removes the override.
+struct pending_config_change {
+    sstring config_name;
+    std::optional<sstring> keyspace_name;
+    std::optional<sstring> table_name;
+    std::optional<sstring> value;
+};
+
 class cluster_config_manager : public peering_sharded_service<cluster_config_manager> {
 public:
     struct lookup_context {
@@ -65,6 +76,12 @@ public:
     bool is_ready() const noexcept { return _is_ready; }
 
     std::optional<sstring> resolve_config(std::string_view config_name, const lookup_context& ctx) const;
+
+    // Like resolve_config(), for a table-oriented `ctx`, as if `changes` were applied:
+    // so that a statement can validate the values that its change would give. At most one
+    // change per option and scope target is expected.
+    std::optional<sstring> resolve_config(std::string_view config_name, const lookup_context& ctx,
+            std::span<const pending_config_change> changes) const;
 
     // Resolve a table-oriented option for a table, by name, in the option's native type,
     // without substituting the registered default: these report absence where the

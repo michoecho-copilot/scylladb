@@ -21,6 +21,9 @@
 #include "locator/host_id.hh"
 #include "schema/schema_registry.hh"
 #include "service/migration_manager.hh"
+#include "db/cluster_config_manager.hh"
+#include "db/cluster_config_registry.hh"
+#include "sstables/sstables_manager.hh"
 #include <seastar/core/on_internal_error.hh>
 #include "service/storage_proxy.hh"
 #include "service/raft/group0_state_machine.hh"
@@ -588,10 +591,11 @@ static future<utils::chunked_vector<mutation>> include_keyspace(
 }
 
 static future<utils::chunked_vector<mutation>> do_prepare_new_column_families_announcement(storage_proxy& sp,
-        const keyspace_metadata& ksm, std::vector<schema_ptr> cfms, api::timestamp_type timestamp) {
+        const keyspace_metadata& ksm, std::vector<schema_ptr> cfms, api::timestamp_type timestamp,
+        std::vector<db::pending_config_change> config_changes = {}) {
     auto& db = sp.local_db();
 
-    return seastar::async([&sp, &db, &ksm, timestamp, cfms = std::move(cfms)] mutable {
+    return seastar::async([&sp, &db, &ksm, timestamp, cfms = std::move(cfms), config_changes = std::move(config_changes)] mutable {
         for (auto cfm : cfms) {
             if (db.has_schema(cfm->ks_name(), cfm->cf_name())) {
                 throw exceptions::already_exists_exception(cfm->ks_name(), cfm->cf_name());
@@ -602,6 +606,7 @@ static future<utils::chunked_vector<mutation>> do_prepare_new_column_families_an
             for (auto* ext : db.extensions().sstable_file_io_extensions()) {
                 ext->validate_new_table(*cfm);
             }
+            db.get_user_sstables_manager().validate_parquet_encryption(*cfm, config_changes);
         }
         validate_no_tablets_migration(sp, ksm, "create table");
 
@@ -624,16 +629,21 @@ static future<utils::chunked_vector<mutation>> do_prepare_new_column_families_an
 }
 
 static future<utils::chunked_vector<mutation>> do_prepare_new_column_family_announcement(storage_proxy& sp,
-        const keyspace_metadata& ksm, schema_ptr cfm, api::timestamp_type timestamp) {
-    return do_prepare_new_column_families_announcement(sp, ksm, std::vector<schema_ptr>{std::move(cfm)}, timestamp);
+        const keyspace_metadata& ksm, schema_ptr cfm, api::timestamp_type timestamp, std::vector<db::pending_config_change> config_changes = {}) {
+    return do_prepare_new_column_families_announcement(sp, ksm, std::vector<schema_ptr>{std::move(cfm)}, timestamp, std::move(config_changes));
 }
 
 future<utils::chunked_vector<mutation>> prepare_new_column_family_announcement(storage_proxy& sp, schema_ptr cfm, api::timestamp_type timestamp) {
-  return validate(cfm).then([&sp, cfm, timestamp] {
+    return prepare_new_column_family_announcement(sp, std::move(cfm), timestamp, {});
+}
+
+future<utils::chunked_vector<mutation>> prepare_new_column_family_announcement(storage_proxy& sp, schema_ptr cfm, api::timestamp_type timestamp,
+        std::vector<db::pending_config_change> config_changes) {
+  return validate(cfm).then([&sp, cfm, timestamp, config_changes = std::move(config_changes)] () mutable {
     try {
         auto& db = sp.get_db().local();
         auto ksm = db.find_keyspace(cfm->ks_name()).metadata();
-        return do_prepare_new_column_family_announcement(sp, *ksm, cfm, timestamp);
+        return do_prepare_new_column_family_announcement(sp, *ksm, cfm, timestamp, std::move(config_changes));
     } catch (const replica::no_such_keyspace& e) {
         throw exceptions::configuration_exception(format("Cannot add table '{}' to non existing keyspace '{}'.", cfm->cf_name(), cfm->ks_name()));
     }
@@ -663,12 +673,26 @@ future<> prepare_new_column_families_announcement(utils::chunked_vector<mutation
 
 future<utils::chunked_vector<mutation>> prepare_column_family_update_announcement(storage_proxy& sp,
         schema_ptr cfm, std::vector<view_ptr> view_updates, api::timestamp_type ts) {
+    return prepare_column_family_update_announcement(sp, std::move(cfm), std::move(view_updates), ts, {});
+}
+
+future<utils::chunked_vector<mutation>> prepare_column_family_update_announcement(storage_proxy& sp,
+        schema_ptr cfm, std::vector<view_ptr> view_updates, api::timestamp_type ts, std::vector<db::pending_config_change> config_changes) {
     warn(unimplemented::cause::VALIDATION);
     co_await validate(cfm);
     try {
         auto& db = sp.local_db();
         auto&& old_schema = db.find_column_family(cfm->ks_name(), cfm->cf_name()).schema(); // FIXME: Should we lookup by id?
         auto&& keyspace = db.find_keyspace(cfm->ks_name()).metadata();
+        // A schema change can add leaves, or turn encryption on.
+        db.get_user_sstables_manager().validate_parquet_encryption_change(*old_schema, *cfm, config_changes);
+        for (const auto& view : view_updates) {
+            if (auto old_view = keyspace->cf_meta_data().find(view->cf_name()); old_view != keyspace->cf_meta_data().end()) {
+                db.get_user_sstables_manager().validate_parquet_encryption_change(*old_view->second, *view, config_changes);
+            } else {
+                db.get_user_sstables_manager().validate_parquet_encryption(*view, config_changes);
+            }
+        }
         // Creating an index adds its backing view. Dropping one removes a view, which
         // takes its tablet map along. Other table updates don't change the set of
         // tables in the keyspace and so they are ignored.
@@ -699,6 +723,37 @@ future<utils::chunked_vector<mutation>> prepare_column_family_update_announcemen
         auto&& ex = std::make_exception_ptr(exceptions::configuration_exception(format("Cannot update non existing table '{}' in keyspace '{}'.",
                                                          cfm->cf_name(), cfm->ks_name())));
         co_return coroutine::exception(std::move(ex));
+    }
+}
+
+future<> validate_parquet_encryption_config_changes(storage_proxy& sp, std::vector<db::pending_config_change> changes) {
+    namespace name = db::cluster_config_registry::option_name;
+    std::erase_if(changes, [] (const db::pending_config_change& c) {
+        return c.config_name != name::sstable_data_format && c.config_name != name::parquet_encryption;
+    });
+    if (changes.empty()) {
+        co_return;
+    }
+    auto& db = sp.local_db();
+    auto& sm = db.get_user_sstables_manager();
+    // The tables that a change affects. A view follows the table scope of its base table.
+    auto affected = [&changes] (const schema& s) {
+        const auto& table = s.is_view() ? s.view_info()->base_name() : s.cf_name();
+        return std::ranges::any_of(changes, [&] (const db::pending_config_change& c) {
+            return !c.keyspace_name || (*c.keyspace_name == s.ks_name() && (!c.table_name || *c.table_name == table));
+        });
+    };
+    std::vector<schema_ptr> schemas;
+    for (const auto& [ks_name, ks] : db.get_keyspaces()) {
+        for (const auto& [cf_name, s] : ks->metadata()->cf_meta_data()) {
+            if (affected(*s)) {
+                schemas.push_back(s);
+            }
+        }
+    }
+    for (const auto& s : schemas) {
+        sm.validate_parquet_encryption_change(*s, *s, changes);
+        co_await coroutine::maybe_yield();
     }
 }
 
@@ -905,6 +960,7 @@ static future<> add_view_building_tasks_mutations(storage_proxy& sp, view_ptr vi
 future<utils::chunked_vector<mutation>> prepare_new_view_announcement(storage_proxy& sp, view_ptr view, api::timestamp_type ts) {
     co_await validate(view);
     auto& db = sp.local_db();
+    db.get_user_sstables_manager().validate_parquet_encryption(*view);
 
     try {
         auto keyspace = db.find_keyspace(view->ks_name()).metadata();
@@ -941,6 +997,7 @@ future<utils::chunked_vector<mutation>> prepare_view_update_announcement(storage
         if (!old_view->is_view()) {
             co_await coroutine::return_exception(exceptions::invalid_request_exception("Cannot use ALTER MATERIALIZED VIEW on Table. (Did you mean ALTER TABLE)?"));
         }
+        sp.local_db().get_user_sstables_manager().validate_parquet_encryption_change(*old_view, *view, {});
         mlogger.info("Update view '{}.{}' From {} To {}", view->ks_name(), view->cf_name(), *old_view, *view);
         auto mutations = db::schema_tables::make_update_view_mutations(keyspace, view_ptr(old_view), std::move(view), ts, true);
         co_return co_await include_keyspace(sp, *keyspace, std::move(mutations));

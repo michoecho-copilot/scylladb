@@ -1637,6 +1637,13 @@ public:
     // recorded nothing. The sstable calls it before it reads the footer of
     // the Data file, unless another shard already read it.
     virtual future<std::optional<parquet::data_key>> parquet_key_for_read(const sstable&);
+    // Whether parquet_encryption_for_write() would encrypt the Data file of a
+    // new Parquet sstable of the table with schema `s` with the `modular`
+    // scheme. sstables_manager::validate_parquet_encryption() uses it to
+    // check the limits of modular encryption.
+    virtual bool encrypts_parquet_data_file(const schema& s) const {
+        return false;
+    }
 };
 
 // safely removes the table directory.

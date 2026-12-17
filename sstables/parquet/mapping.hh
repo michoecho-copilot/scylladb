@@ -601,6 +601,11 @@ std::vector<sstring> key_parquet_names(const ::schema& s);
 /// false cannot be written as Parquet.
 bool parquet_names_fit(const ::schema& s) noexcept;
 
+/// The number of leaves that the mapping declares for a table with schema
+/// `s`: the most leaf columns that a Data file of the table can have. Throws
+/// std::invalid_argument if a type of `s` cannot be stored.
+uint64_t declared_leaves(const ::schema& s);
+
 /// The types of the partition key columns in a serialization header, which
 /// stores one type for a single-column key and a CompositeType otherwise.
 std::vector<data_type> partition_key_types(const serialization_header& h);
