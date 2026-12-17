@@ -199,6 +199,15 @@ struct column_metadata {
     bool operator==(const column_metadata&) const = default;
 };
 
+/// The ColumnCryptoMetaData union of modular encryption, by the field id of
+/// its member. Our files encrypt every column with the footer key. The
+/// parser records a column key, and skips its parameters, so that the
+/// caller can reject it.
+enum class column_crypto : int16_t {
+    footer_key = 1,
+    column_key = 2,
+};
+
 /// A column chunk's entry in the footer.
 ///
 /// The i-th chunk of a row group belongs to the i-th leaf of the schema,
@@ -209,10 +218,14 @@ struct column_metadata {
 struct column_chunk {
     /// Deprecated in the specification and ignored by readers, but required in the Thrift.
     int64_t file_offset = 0;
-    /// Optional in the Thrift only for Parquet's own encryption, which we do not support.
+    /// Optional in the Thrift only for columns encrypted with their own key,
+    /// whose metadata is encrypted separately. Our files do not use them, and
+    /// the parser rejects such metadata.
     column_metadata meta_data;
     std::optional<int64_t> offset_index_offset;
     std::optional<int32_t> offset_index_length;
+    /// Set in a file with modular encryption.
+    std::optional<column_crypto> crypto;
 
     bool operator==(const column_chunk&) const = default;
 };
@@ -276,6 +289,31 @@ struct page_header {
     bool operator==(const page_header&) const = default;
 };
 
+/// The EncryptionAlgorithm union of modular encryption, by the field id of
+/// its member, with the parameters of its member. AesGcmV1 and AesGcmCtrV1
+/// have the same parameters.
+struct encryption_algorithm {
+    enum class kind : int16_t {
+        aes_gcm_v1 = 1,
+        aes_gcm_ctr_v1 = 2,
+    };
+    kind k{};
+    std::optional<sstring> aad_prefix;
+    std::optional<sstring> aad_file_unique;
+    std::optional<bool> supply_aad_prefix;
+
+    bool operator==(const encryption_algorithm&) const = default;
+};
+
+/// FileCryptoMetaData: the plaintext start of an encrypted footer. The
+/// encrypted FileMetaData follows it.
+struct file_crypto_metadata {
+    encryption_algorithm algorithm;
+    std::optional<sstring> key_metadata;
+
+    bool operator==(const file_crypto_metadata&) const = default;
+};
+
 struct page_location {
     int64_t offset{};
     int32_t compressed_page_size{};
@@ -294,6 +332,7 @@ struct offset_index {
 
 void write_page_header(const page_header& h, bytes_ostream& out);
 void write_offset_index(const offset_index& idx, bytes_ostream& out);
+void write_file_crypto_metadata(const file_crypto_metadata& m, bytes_ostream& out);
 
 /// Serializes the footer into memory.
 /// Yields between row groups when it runs in a seastar thread.
@@ -323,12 +362,21 @@ using row_group_source = noncopyable_function<row_group(size_t index)>;
 /// until the end of the file.
 footer_info write_file_metadata(const file_metadata& md, size_t row_group_count, row_group_source source, sstables::file_writer& out);
 
+/// Serializes the footer with the row groups from `source`, as
+/// write_file_metadata() does, and passes the bytes to `consume` in pieces
+/// of about 64 KiB, in order. `consume` may clear its argument. `source` is
+/// called once for each index, in increasing order. The serialized footer
+/// is never held in memory as a whole. Must run in a seastar thread.
+void serialize_file_metadata_in_pieces(const file_metadata& md, size_t row_group_count, const row_group_source& source,
+        const noncopyable_function<void(bytes_ostream&)>& consume);
+
 // Parsing. The parsers treat their input as untrusted. Each raises the
 // malformed sstable error when the input does not decode.
 
 /// Parses a page header. The page follows at `d.position()` of the input.
 page_header parse_page_header(thrift::decoder& d);
 offset_index parse_offset_index(thrift::decoder& d);
+file_crypto_metadata parse_file_crypto_metadata(thrift::decoder& d);
 
 /// Receives the footer from parse_file_metadata(), one piece at a time.
 ///

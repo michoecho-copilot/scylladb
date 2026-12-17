@@ -160,6 +160,17 @@ void write_column_chunk(encoder& e, const column_chunk& c, std::span<const std::
     if (c.offset_index_length) {
         e.write_i32_field(5, *c.offset_index_length);
     }
+    if (c.crypto) {
+        // EncryptionWithColumnKey has a required field, which we do not write.
+        if (*c.crypto != column_crypto::footer_key) {
+            on_internal_error(parquet_metadata_logger, "Parquet metadata: cannot write a column key");
+        }
+        // The member, EncryptionWithFooterKey, is an empty struct.
+        e.begin_struct_field(8);
+        e.begin_struct_field(static_cast<int16_t>(*c.crypto));
+        e.end_struct();
+        e.end_struct();
+    }
     e.end_struct();
 }
 
@@ -319,6 +330,28 @@ void write_offset_index(const offset_index& idx, bytes_ostream& out) {
     e.end_struct();
 }
 
+void write_file_crypto_metadata(const file_crypto_metadata& m, bytes_ostream& out) {
+    encoder e(out);
+    e.begin_struct();
+    e.begin_struct_field(1);
+    e.begin_struct_field(static_cast<int16_t>(m.algorithm.k));
+    if (m.algorithm.aad_prefix) {
+        e.write_binary_field(1, *m.algorithm.aad_prefix);
+    }
+    if (m.algorithm.aad_file_unique) {
+        e.write_binary_field(2, *m.algorithm.aad_file_unique);
+    }
+    if (m.algorithm.supply_aad_prefix) {
+        e.write_bool_field(3, *m.algorithm.supply_aad_prefix);
+    }
+    e.end_struct();
+    e.end_struct();
+    if (m.key_metadata) {
+        e.write_binary_field(2, *m.key_metadata);
+    }
+    e.end_struct();
+}
+
 bytes_ostream serialize_file_metadata(const file_metadata& md) {
     bytes_ostream out;
     serialize_file_metadata(md, md.row_groups.size(), [&] (size_t i) { return md.row_groups[i]; }, out, [] (bytes_ostream&) {});
@@ -343,6 +376,19 @@ static footer_info do_write_file_metadata(const file_metadata& md, size_t row_gr
     });
     write_out(buf);
     return info;
+}
+
+void serialize_file_metadata_in_pieces(const file_metadata& md, size_t row_group_count, const row_group_source& source,
+        const noncopyable_function<void(bytes_ostream&)>& consume) {
+    bytes_ostream buf;
+    serialize_file_metadata(md, row_group_count, source, buf, [&] (bytes_ostream& pending) {
+        if (pending.size() >= footer_flush_threshold) {
+            consume(pending);
+        }
+    });
+    if (!buf.empty()) {
+        consume(buf);
+    }
 }
 
 footer_info write_file_metadata(const file_metadata& md, sstables::file_writer& out) {
@@ -545,9 +591,24 @@ column_chunk parse_column_chunk(decoder& d, path_buffer& path) {
         case 3: seen.add(d, f); c.meta_data = parse_column_metadata(d, f, path); break;
         case 4: seen.add(d, f); c.offset_index_offset = d.read_i64(f); break;
         case 5: seen.add(d, f); c.offset_index_length = d.read_i32(f); break;
-        case 8:
+        case 8: {
+            seen.add(d, f);
+            std::optional<column_crypto> crypto;
+            d.read_struct(f, [&] (const field_header& member) {
+                if (crypto) {
+                    d.fail("ColumnCryptoMetaData has more than one member");
+                }
+                crypto = static_cast<column_crypto>(member.id);
+                d.skip(member);
+            });
+            if (!crypto) {
+                d.fail("ColumnCryptoMetaData has no member");
+            }
+            c.crypto = crypto;
+            break;
+        }
         case 9:
-            d.fail("Parquet modular encryption is not supported");
+            d.fail("ColumnMetaData encrypted with a column key is not supported");
         default: d.skip(f);
         }
     });
@@ -618,7 +679,8 @@ void parse_file_metadata(decoder& d, file_metadata_visitor& v) {
         }
         case 6: seen.add(d, f); v.on_created_by(d.read_string(f)); break;
         case 8:
-            d.fail("Parquet modular encryption is not supported");
+        case 9:
+            d.fail("the plaintext footer mode of Parquet modular encryption is not supported");
         default: d.skip(f);
         }
     });
@@ -722,6 +784,48 @@ offset_index parse_offset_index(decoder& d) {
     });
     seen.require(d, {1}, "OffsetIndex");
     return idx;
+}
+
+file_crypto_metadata parse_file_crypto_metadata(decoder& d) {
+    file_crypto_metadata m;
+    field_set seen;
+    d.read_struct([&] (const field_header& f) {
+        switch (f.id) {
+        case 1: {
+            seen.add(d, f);
+            bool has_member = false;
+            d.read_struct(f, [&] (const field_header& member) {
+                if (has_member) {
+                    d.fail("EncryptionAlgorithm has more than one member");
+                }
+                has_member = true;
+                m.algorithm.k = static_cast<encryption_algorithm::kind>(member.id);
+                if (member.id != static_cast<int16_t>(encryption_algorithm::kind::aes_gcm_v1)
+                        && member.id != static_cast<int16_t>(encryption_algorithm::kind::aes_gcm_ctr_v1)) {
+                    d.skip(member);
+                    return;
+                }
+                field_set params;
+                d.read_struct(member, [&] (const field_header& g) {
+                    switch (g.id) {
+                    case 1: params.add(d, g); m.algorithm.aad_prefix = d.read_string(g); break;
+                    case 2: params.add(d, g); m.algorithm.aad_file_unique = d.read_string(g); break;
+                    case 3: params.add(d, g); m.algorithm.supply_aad_prefix = d.read_bool(g); break;
+                    default: d.skip(g);
+                    }
+                });
+            });
+            if (!has_member) {
+                d.fail("EncryptionAlgorithm has no member");
+            }
+            break;
+        }
+        case 2: seen.add(d, f); m.key_metadata = d.read_string(f); break;
+        default: d.skip(f);
+        }
+    });
+    seen.require(d, {1}, "FileCryptoMetaData");
+    return m;
 }
 
 void parse_file_metadata(thrift::byte_source& source, uint64_t length, file_metadata_visitor& v) {

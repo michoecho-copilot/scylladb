@@ -20,6 +20,7 @@ target_sources(sstables
     parquet/bit_util.cc
     parquet/compression.cc
     parquet/encoding.cc
+    parquet/encryption.cc
     parquet/fetcher.cc
     parquet/file_summary.cc
     parquet/file_verifier.cc
@@ -71,6 +72,7 @@ target_link_libraries(sstables
     readers
     tracing
     absl::headers
+    crypto
     ZLIB::ZLIB)
 if (Scylla_USE_PRECOMPILED_HEADER_USE)
   target_precompile_headers(sstables REUSE_FROM scylla-precompiled-header)
