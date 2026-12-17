@@ -5,6 +5,7 @@
 #
 
 import asyncio
+import base64
 import contextlib
 import tempfile
 import time
@@ -37,6 +38,10 @@ from cassandra import ConsistencyLevel
 from cassandra.cluster import Session as CassandraSession, NoHostAvailable
 from cassandra.protocol import ConfigurationException
 from cassandra.auth import PlainTextAuthProvider
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+import pyarrow.parquet as pq
+import pyarrow.parquet.encryption as pe
 
 import pytest
 
@@ -655,3 +660,109 @@ async def test_keycache_does_not_expire_when_active(manager, tmpdir, suite_log_d
                         await do_prepare_write_workload(cql, table_name, keys0)
                     finally:
                         error_state.enter_error_state(False)
+
+
+def _local_scylla_key(key_file: str, cipher: str, strength: int) -> bytes:
+    """The key of the local-file key provider for `cipher` and `strength`.
+    Each line of the key file is `<cipher>:<strength>:<base64 key>`."""
+    with open(key_file) as f:
+        for line in f:
+            c, s, key = line.strip().rsplit(":", 2)
+            if c == cipher and int(s) == strength:
+                return base64.b64decode(key)
+    raise KeyError(f"no {cipher}:{strength} key in {key_file}")
+
+
+def _scylla_kek(scylla_key: bytes, info: bytes, length: int) -> bytes:
+    """HKDF-SHA256 of a Scylla key with no salt, as Scylla derives the
+    key-encryption key and its ID for Parquet modular encryption."""
+    return HKDF(algorithm=hashes.SHA256(), length=length, salt=None, info=info).derive(scylla_key)
+
+
+def _key_material(data: bytes) -> dict:
+    """The PKMT1 key material in the unencrypted FileCryptoMetaData of a
+    Parquet file with modular encryption. The JSON object is flat."""
+    start = data.index(b'{"keyMaterialType"')
+    return json.loads(data[start:data.index(b"}", start) + 1])
+
+
+async def test_parquet_data_file_outside_reader(manager: ScyllaClusterManager, workdir):
+    """A Parquet tool with access to the keys reads the Data file of an
+    encrypted table with Parquet modular encryption in place.
+
+    The node writes Parquet sstables of a table that uses the local-file key
+    provider. Arrow reads Data.parquet with a KmsClient that does what the
+    user documentation describes: it reads the Scylla key from the key file
+    that `masterKeyID` names and derives the key-encryption key from it with
+    HKDF. `scylla sstable` dumps and validates the same sstable."""
+    cipher, strength = "AES/CBC/PKCS5Padding", 128
+    key_file = os.path.join(workdir, "data_encryption_key")
+    # Every new user table gets Parquet sstables.
+    server = await manager.server_add(cmdline=["--smp=1"], append_env={"SCYLLA_TEST_SSTABLE_DATA_FORMAT_DEFAULT": "parquet"})
+    cql = manager.get_cql()
+    rows = {pk: f"value {pk}" for pk in range(100)}
+    async with new_test_keyspace(manager, "WITH replication = {'class': 'NetworkTopologyStrategy', 'replication_factor': 1}") as ks:
+        await cql.run_async(f"""CREATE TABLE {ks}.t (pk int PRIMARY KEY, v text)
+            WITH scylla_encryption_options = {{'key_provider': 'LocalFileSystemKeyProviderFactory', 'secret_key_file': '{key_file}',
+            'cipher_algorithm': '{cipher}', 'secret_key_strength': {strength}}}""")
+        stmt = cql.prepare(f"INSERT INTO {ks}.t (pk, v) VALUES (?, ?)")
+        await asyncio.gather(*[cql.run_async(stmt, [pk, v]) for pk, v in rows.items()])
+        await manager.api.keyspace_flush(server.ip_addr, ks, "t")
+
+        node_workdir = await manager.server_get_workdir(server.server_id)
+        # One sstable for each tablet.
+        data_files = glob_live_sstable_files(os.path.join(node_workdir, "data", ks, "t-*", "*-Data.parquet"))
+        assert data_files
+        host_id = await manager.get_host_id(server.server_id)
+        scylla_key = _local_scylla_key(key_file, cipher, strength)
+
+        class ScyllaLocalFileKmsClient(pe.KmsClient):
+            """The KmsClient of the user documentation, for the local-file provider."""
+            def __init__(self, config):
+                super().__init__()
+                assert config.kms_instance_id == "scylla:local"
+                self.cipher = config.custom_kms_conf["cipher_algorithm"]
+                self.strength = int(config.custom_kms_conf["secret_key_strength"])
+
+            def wrap_key(self, key_bytes, master_key_identifier):
+                raise NotImplementedError("read only")
+
+            def unwrap_key(self, wrapped_key, master_key_identifier):
+                key = _local_scylla_key(master_key_identifier, self.cipher, self.strength)
+                return _scylla_kek(key, b"scylla parquet kek v1", 32)
+
+        decryption = pe.CryptoFactory(ScyllaLocalFileKmsClient).file_decryption_properties(
+            pe.KmsConnectionConfig(custom_kms_conf={"cipher_algorithm": cipher, "secret_key_strength": str(strength)}))
+        scylla_path = await manager.server_get_exe(server.server_id)
+        tool_args = ["--scylla-yaml-file", os.path.join(node_workdir, "conf", "scylla.yaml")]
+        read_by_arrow = {}
+        read_by_tool = {}
+        for data_file in data_files:
+            with open(data_file, "rb") as f:
+                data = f.read()
+            assert data[:4] == b"PARE" and data[-4:] == b"PARE"
+
+            # The key material names the key, and its KEK ID is derived from the key.
+            material = _key_material(data)
+            assert material["kmsInstanceID"] == "scylla:local"
+            assert material["masterKeyID"] == key_file
+            assert material["wrappedKEK"] == ""
+            assert material["scyllaCipherAlgorithm"] == cipher and material["scyllaSecretKeyStrength"] == strength
+            assert material["scyllaWriterHostID"] == host_id
+            assert base64.b64decode(material["keyEncryptionKeyID"]) == _scylla_kek(scylla_key, b"scylla parquet kek id v1", 16)
+
+            table = pq.read_table(data_file, decryption_properties=decryption)
+            read_by_arrow.update(zip(table.column("pk").to_pylist(), table.column("v").to_pylist()))
+            # Without the keys, Arrow cannot read the file.
+            with pytest.raises(Exception):
+                pq.read_table(data_file)
+
+            # scylla sstable takes the key of the Data file from Scylla.db.
+            out = json.loads(subprocess.check_output([scylla_path, "sstable", "validate-checksums", *tool_args, data_file]))
+            assert out["sstables"][data_file] == {"has_checksums": True, "has_digest": True, "valid": True}
+            out = json.loads(subprocess.check_output([scylla_path, "sstable", "dump-scylla-metadata", *tool_args, data_file]))
+            assert out["sstables"][data_file]["extension_attributes"]["scylla_parquet_dek"].startswith("0x01")
+            out = json.loads(subprocess.check_output([scylla_path, "sstable", "query", *tool_args, "--output-format", "json", data_file]))
+            read_by_tool.update({r["pk"]: r["v"] for r in out})
+        assert read_by_arrow == rows
+        assert read_by_tool == rows
