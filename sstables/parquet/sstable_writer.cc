@@ -239,6 +239,9 @@ public:
         // See the mx writer.
         estimated_partitions = std::max(uint64_t(1), estimated_partitions);
 
+        // Before any component file exists, so that the file I/O extensions
+        // know the encryption of the Data file when they wrap the files.
+        _sst.obtain_parquet_encryption_for_write(cfg.parquet_encryption.value_or(parquet_encryption_scheme::modular)).get();
         _sealer.open(cfg.origin);
         _data_writer = _sealer.make_digest_data_writer();
         _trie_index.emplace(_sst);
