@@ -209,12 +209,19 @@ a change applies to reads that start after it.
   in compactions with many input SSTables. A change does not affect the SSTables that a running
   compaction already reads.
 
+With :doc:`encryption at rest </operating-scylla/security/encryption-at-rest>`, the
+``parquet_encryption`` option chooses how the Data file of an encrypted table is encrypted. With
+``modular`` (the default), the Data file uses Parquet modular encryption, and a Parquet tool with
+access to the keys can read it in place. With ``file``, it uses the file-level encryption of the
+other components. See :ref:`Parquet SSTables <ear-parquet>`.
+
 A Data file with Parquet modular encryption has limits: at most 32767 leaf columns in the schema,
 32768 row groups, and fewer than 2\ :sup:`32` encryptions under its key. Compaction starts a new
 SSTable when a Data file has used three quarters of the row groups or of the encryptions, so it
 stays within them. A memtable flush, a repair, or a stream writes a single SSTable, and fails when
 it would exceed a limit, as does a compaction with a single partition of more than about 512 GiB
-of compressed data. Such a failure repeats on a retry.
+of compressed data. Such a failure repeats on a retry. A statement that would make a table with
+more than 32767 leaf columns use Parquet modular encryption is rejected.
 
 Integrity
 ---------

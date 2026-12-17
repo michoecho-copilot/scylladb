@@ -2309,6 +2309,148 @@ varies depending on the key provider you are using.
 
             nodetool upgradesstables --include-all-sstables
 
+.. _ear-parquet:
+
+Parquet SSTables
+----------------------
+
+The Data file of a :doc:`Parquet SSTable </architecture/sstable/sstable-parquet>` of an
+encrypted table is encrypted in one of two ways. The ``parquet_encryption``
+:ref:`cluster configuration option <cql-cluster-config-options>` chooses the way for new
+SSTables of a table:
+
+* ``modular`` (the default): Parquet modular encryption. The Data file on disk is a Parquet
+  file with an encrypted footer. A Parquet tool with access to the keys can read it in place.
+* ``file``: the file-level encryption that ScyllaDB uses for every other component. Only
+  ScyllaDB can read the Data file.
+
+.. code-block:: cql
+
+   ALTER TABLE ks.tbl WITH parquet_encryption = 'file';
+   ALTER KEYSPACE ks WITH parquet_encryption = 'file';
+   ALTER CLUSTER WITH parquet_encryption = 'modular';
+
+A table value overrides a keyspace value, which overrides a cluster value. A change applies to
+SSTables written after it. Compaction converts the existing SSTables. All other components use
+file-level encryption in both cases. Key management does not change: every key provider and
+every cipher algorithm works with ``modular``.
+
+With ``modular``, each Data file has its own random data key. Its length follows the
+``secret_key_strength`` of the table, rounded up to 128, 192, or 256 bits. The table's key,
+which the key provider supplies as for any other component, protects the data key:
+
+* The key-encryption key is HKDF-SHA256 of the table's key, with no salt and the info
+  ``scylla parquet kek v1``, 32 bytes.
+* Its ID is HKDF-SHA256 of the table's key, with no salt and the info
+  ``scylla parquet kek id v1``, 16 bytes.
+* The data key is wrapped with AES-256-GCM under the key-encryption key, as in the double
+  wrapping mode of the Parquet key tools.
+
+The Data file holds the wrapped data key in its key metadata, as the JSON key material of the
+Parquet key tools. ``kmsInstanceID`` names the key provider (for example ``scylla:local``), and
+``masterKeyID`` and ``wrappedKEK`` name the table's key:
+
+.. list-table::
+   :widths: 20 40 40
+   :header-rows: 1
+
+   * - Key provider
+     - ``masterKeyID`` and ``wrappedKEK``
+     - How a reader obtains the table's key
+   * - KMS
+     - The AWS key ARN or ID, and the KMS blob of the key
+     - Decrypt the blob with AWS KMS
+   * - GCP
+     - The full resource name of the key, and the KMS blob of the key
+     - Decrypt the blob with GCP Cloud KMS
+   * - Azure
+     - The vault, key, and version, and the wrapped key
+     - Unwrap the key with Azure Key Vault
+   * - KMIP
+     - The KMIP key ID, and an empty string
+     - Fetch the key by its ID
+   * - Local
+     - The key file, and an empty string
+     - Read the key from the key file of the node that wrote the file, for the cipher algorithm
+       and key strength in ``scyllaCipherAlgorithm`` and ``scyllaSecretKeyStrength``
+   * - Replicated
+     - The system key, and the UUID of the key
+     - Read the key's row in ``system_replicated_keys.encrypted_keys`` and decrypt it with the
+       system key
+
+Read a Data File with Parquet Tools
+=====================================
+
+A reader needs the ``Data.parquet`` file, a Parquet reader with modular encryption support
+(for example PyArrow or parquet-java), access to the table's key, and a ``KmsClient``. The
+client's ``unwrap_key()`` obtains the table's key and derives the key-encryption key from it.
+The Parquet library then unwraps the data key.
+
+This example reads a Data file of a table that uses the local key provider with PyArrow:
+
+.. code-block:: python
+
+   import base64
+   import pyarrow.parquet as pq
+   import pyarrow.parquet.encryption as pe
+   from cryptography.hazmat.primitives import hashes
+   from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+
+   def scylla_kek(scylla_key):
+       return HKDF(algorithm=hashes.SHA256(), length=32, salt=None,
+                   info=b"scylla parquet kek v1").derive(scylla_key)
+
+   class ScyllaLocalKmsClient(pe.KmsClient):
+       def __init__(self, config):
+           super().__init__()
+           self.cipher = config.custom_kms_conf["cipher_algorithm"]
+           self.strength = config.custom_kms_conf["secret_key_strength"]
+
+       def wrap_key(self, key_bytes, master_key_identifier):
+           raise NotImplementedError("read only")
+
+       def unwrap_key(self, wrapped_key, master_key_identifier):
+           # master_key_identifier is the key file. Each line is
+           # <cipher algorithm>:<key strength>:<base64 key>.
+           with open(master_key_identifier) as f:
+               for line in f:
+                   cipher, strength, key = line.strip().rsplit(":", 2)
+                   if cipher == self.cipher and strength == self.strength:
+                       return scylla_kek(base64.b64decode(key))
+           raise KeyError("no such key")
+
+   config = pe.KmsConnectionConfig(custom_kms_conf={
+       "cipher_algorithm": "AES/CBC/PKCS5Padding", "secret_key_strength": "128"})
+   decryption = pe.CryptoFactory(ScyllaLocalKmsClient).file_decryption_properties(config)
+   table = pq.read_table("mu-...-big-Data.parquet", decryption_properties=decryption)
+
+For the KMS key provider, ``unwrap_key()`` decrypts the blob with AWS KMS instead:
+
+.. code-block:: python
+
+   def unwrap_key(self, wrapped_key, master_key_identifier):
+       key = self.kms.decrypt(CiphertextBlob=base64.b64decode(wrapped_key),
+                              KeyId=master_key_identifier)["Plaintext"]
+       return scylla_kek(key)
+
+The rows of the Data file are not the rows of the table. Each row holds one piece of a
+partition, and columns whose names start with ``_scylla`` hold ScyllaDB metadata. See
+"Reading the Data file with other tools" in :doc:`Parquet SSTables
+</architecture/sstable/sstable-parquet>` for how to read them.
+
+Limitations:
+
+* The key metadata in the file is bound to the key of the node that wrote it. After that key
+  is retired, a file that another node received by file streaming is readable only by
+  ScyllaDB until compaction rewrites it. Until then, the old key still unlocks it.
+* The client obtains the table's key itself. That key also opens the other components and
+  the other SSTables under it.
+* Tools that take only a raw footer key, such as DuckDB, need the data key computed by hand.
+* Parquet modular encryption allows at most 32767 leaf columns in a file. ScyllaDB rejects a
+  statement that would make a table with more leaf columns use ``modular``: create the table
+  with ``parquet_encryption = 'file'`` instead. Turning on ``user_info_encryption`` for such a
+  table is not checked, and its writes then fail.
+
 When a Key is Lost
 ----------------------
 
