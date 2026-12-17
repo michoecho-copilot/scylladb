@@ -10,7 +10,9 @@
 //
 // The Thrift compact protocol is checked against hand-written byte vectors.
 // The metadata structures are checked by round trips, and against Arrow C++,
-// which serves as the reference Parquet implementation. Arrow's low-level
+// which serves as the reference Parquet implementation. The modules of
+// modular encryption are checked by round trips and by damage; the tests
+// of the writer and of the reader check them against Arrow. Arrow's low-level
 // Parquet reader starts no threads when it reads from an in-memory buffer,
 // so it can run inside a Seastar test.
 
@@ -35,6 +37,7 @@
 
 #include "sstables/exceptions.hh"
 #include "sstables/file_writer.hh"
+#include "sstables/parquet/encryption.hh"
 #include "sstables/parquet/metadata.hh"
 #include "sstables/parquet/thrift.hh"
 #include "sstables/parquet/writer.hh"
@@ -529,6 +532,9 @@ pq::file_metadata make_file_metadata(int n_row_groups) {
                 chunk.offset_index_offset.reset();
                 chunk.offset_index_length.reset();
             }
+            if (c == 3) {
+                chunk.crypto = pq::column_crypto::footer_key;
+            }
             g.columns.push_back(std::move(chunk));
             offset += 125;
         }
@@ -886,4 +892,336 @@ SEASTAR_THREAD_TEST_CASE(test_arrow_reads_our_metadata) {
     BOOST_REQUIRE_EQUAL(md.row_groups[0].num_rows, 3);
     BOOST_REQUIRE_EQUAL(md.row_groups[1].num_rows, 9);
     BOOST_REQUIRE_EQUAL(md.schema.size(), 3);
+}
+
+// Modular encryption
+
+namespace {
+
+std::string to_string(const fragmented_temporary_buffer& b) {
+    std::string s;
+    for (const auto& frag : b) {
+        s.append(frag.get(), frag.size());
+    }
+    return s;
+}
+
+bytes_ostream to_ostream(std::string_view s) {
+    bytes_ostream out;
+    out.write(s.data(), s.size());
+    return out;
+}
+
+// The bytes of a module, as the reader fetches them: in fragments of at
+// most 128 KiB.
+fragmented_temporary_buffer as_buffer(const std::string& s) {
+    return fragmented_temporary_buffer(s.data(), s.size());
+}
+
+std::string pattern(size_t n, uint8_t seed) {
+    std::string s(n, '\0');
+    for (size_t i = 0; i < n; ++i) {
+        s[i] = char(seed + i * 7 + (i >> 8));
+    }
+    return s;
+}
+
+uint32_t le32(const std::string& s, size_t at) {
+    uint32_t v = 0;
+    for (int i = 0; i < 4; ++i) {
+        v |= uint32_t(uint8_t(s[at + i])) << (8 * i);
+    }
+    return v;
+}
+
+std::string decrypt_gcm(const pq::file_cipher& c, const pq::module_id& id, const std::string& module) {
+    auto buf = as_buffer(module);
+    return to_string(c.decrypt_gcm(id, pq::byte_array_view(buf)));
+}
+
+} // anonymous namespace
+
+SEASTAR_THREAD_TEST_CASE(test_data_key) {
+    for (size_t n : {size_t(0), size_t(8), size_t(15), size_t(17), size_t(31), size_t(33), size_t(64)}) {
+        BOOST_REQUIRE_THROW(pq::data_key(bytes(bytes::initialized_later(), n)), std::invalid_argument);
+        BOOST_REQUIRE_THROW(pq::data_key::generate(n), std::invalid_argument);
+    }
+    for (size_t n : {size_t(16), size_t(24), size_t(32)}) {
+        const auto a = pq::data_key::generate(n);
+        const auto b = pq::data_key::generate(n);
+        BOOST_REQUIRE_EQUAL(a.size(), n);
+        BOOST_REQUIRE(a.view() != b.view());
+        BOOST_REQUIRE(pq::data_key(a.view()).view() == a.view());
+    }
+}
+
+SEASTAR_THREAD_TEST_CASE(test_module_aad) {
+    const auto unique = bytes{1, 2, 3, 4, 5, 6, 7, 8};
+    const pq::file_cipher c(pq::data_key::generate(16), unique);
+    BOOST_REQUIRE(c.aad_file_unique() == bytes_view(unique));
+    auto expect = [&] (const pq::module_id& id, std::initializer_list<uint8_t> suffix) {
+        bytes expected = unique;
+        for (auto b : suffix) {
+            expected += bytes{int8_t(b)};
+        }
+        BOOST_REQUIRE_EQUAL(c.module_aad(id), expected);
+    };
+    // The footer has only the module type.
+    expect({.type = pq::module_type::footer, .row_group = 1, .column = 2, .page = 3}, {0});
+    // The others have the row group and the column ordinals, in 16 bits, little endian.
+    expect({.type = pq::module_type::offset_index, .row_group = 0x102, .column = 0x7fff, .page = 3}, {7, 0x02, 0x01, 0xff, 0x7f});
+    expect({.type = pq::module_type::dictionary_page_header, .row_group = 5, .column = 6}, {5, 5, 0, 6, 0});
+    // A data page header also has the page ordinal.
+    expect({.type = pq::module_type::data_page_header, .row_group = 1, .column = 2, .page = 0x304}, {4, 1, 0, 2, 0, 0x04, 0x03});
+}
+
+SEASTAR_THREAD_TEST_CASE(test_gcm_modules) {
+    for (size_t key_length : {size_t(16), size_t(24), size_t(32)}) {
+        const pq::file_cipher c(pq::data_key::generate(key_length));
+        BOOST_REQUIRE_EQUAL(c.aad_file_unique().size(), pq::file_cipher::aad_file_unique_size);
+        const pq::module_id id{.type = pq::module_type::data_page_header, .row_group = 3, .column = 7, .page = 11};
+        // Sizes that span the fragments of the input and of the output.
+        for (size_t n : {size_t(0), size_t(1), size_t(100), size_t(5000), size_t(300 << 10)}) {
+            const auto plain = pattern(n, n);
+            bytes_ostream out;
+            c.encrypt_gcm(id, to_ostream(plain), out);
+            const auto module = to_string(out);
+            BOOST_REQUIRE_EQUAL(module.size(), n + pq::gcm_module_overhead);
+            BOOST_REQUIRE_EQUAL(le32(module, 0), module.size() - 4);
+            BOOST_REQUIRE_EQUAL(decrypt_gcm(c, id, module), plain);
+            if (n >= 16) {
+                BOOST_REQUIRE(module.find(plain.substr(0, 16)) == std::string::npos);
+            }
+            // The nonce is new every time.
+            bytes_ostream again;
+            c.encrypt_gcm(id, to_ostream(plain), again);
+            BOOST_REQUIRE(to_string(again).substr(4, 12) != module.substr(4, 12));
+        }
+
+        const auto plain = pattern(1000, 1);
+        bytes_ostream out;
+        c.encrypt_gcm(id, to_ostream(plain), out);
+        const auto module = to_string(out);
+        // Every damaged byte fails: the length, the nonce, the ciphertext, and the tag.
+        for (size_t i = 0; i < module.size(); ++i) {
+            auto damaged = module;
+            damaged[i] ^= 0x10;
+            BOOST_REQUIRE_THROW(decrypt_gcm(c, id, damaged), malformed_sstable_exception);
+        }
+        // Truncated and extended modules.
+        BOOST_REQUIRE_THROW(decrypt_gcm(c, id, module.substr(0, module.size() - 1)), malformed_sstable_exception);
+        BOOST_REQUIRE_THROW(decrypt_gcm(c, id, module + "x"), malformed_sstable_exception);
+        BOOST_REQUIRE_THROW(decrypt_gcm(c, id, module.substr(0, 20)), malformed_sstable_exception);
+        // Another identity of the module.
+        for (auto other : {pq::module_id{.type = pq::module_type::data_page, .row_group = 3, .column = 7, .page = 11},
+                pq::module_id{.type = pq::module_type::data_page_header, .row_group = 4, .column = 7, .page = 11},
+                pq::module_id{.type = pq::module_type::data_page_header, .row_group = 3, .column = 6, .page = 11},
+                pq::module_id{.type = pq::module_type::data_page_header, .row_group = 3, .column = 7, .page = 12}}) {
+            BOOST_REQUIRE_THROW(decrypt_gcm(c, other, module), malformed_sstable_exception);
+        }
+        // Another key, or another file.
+        const pq::file_cipher other_key(pq::data_key::generate(key_length), bytes(c.aad_file_unique()));
+        BOOST_REQUIRE_THROW(decrypt_gcm(other_key, id, module), malformed_sstable_exception);
+        const pq::file_cipher other_file(c.key());
+        BOOST_REQUIRE_THROW(decrypt_gcm(other_file, id, module), malformed_sstable_exception);
+        // The page ordinal is not part of the AAD of an OffsetIndex.
+        const pq::module_id oi{.type = pq::module_type::offset_index, .row_group = 1, .column = 2, .page = 3};
+        bytes_ostream oi_out;
+        c.encrypt_gcm(oi, to_ostream(plain), oi_out);
+        BOOST_REQUIRE_EQUAL(decrypt_gcm(c, pq::module_id{.type = pq::module_type::offset_index, .row_group = 1, .column = 2}, to_string(oi_out)), plain);
+        // A contiguous input.
+        BOOST_REQUIRE_EQUAL(to_string(c.decrypt_gcm(id, single_fragmented_view(bytes_view(reinterpret_cast<const int8_t*>(module.data()), module.size())))),
+                plain);
+    }
+}
+
+SEASTAR_THREAD_TEST_CASE(test_ctr_modules) {
+    for (size_t key_length : {size_t(16), size_t(24), size_t(32)}) {
+        const pq::file_cipher c(pq::data_key::generate(key_length));
+        for (size_t n : {size_t(0), size_t(1), size_t(17), size_t(200 << 10)}) {
+            // The module of a concatenation equals that of the whole.
+            const auto a = pattern(n / 3, 1);
+            const auto b = pattern(n - n / 3, 2);
+            const auto oa = to_ostream(a);
+            const auto ob = to_ostream(b);
+            bytes_ostream out;
+            c.encrypt_ctr({&oa, &ob}, out);
+            const auto module = to_string(out);
+            BOOST_REQUIRE_EQUAL(module.size(), n + pq::ctr_module_overhead);
+            BOOST_REQUIRE_EQUAL(le32(module, 0), module.size() - 4);
+            auto buf = as_buffer(module);
+            BOOST_REQUIRE_EQUAL(to_string(c.decrypt_ctr(pq::byte_array_view(buf))), a + b);
+            // CTR does not authenticate: a damaged byte changes the plaintext.
+            if (n) {
+                auto damaged = module;
+                damaged[pq::ctr_module_overhead] ^= 1;
+                auto dbuf = as_buffer(damaged);
+                const auto got = to_string(c.decrypt_ctr(pq::byte_array_view(dbuf)));
+                BOOST_REQUIRE_EQUAL(got.size(), n);
+                BOOST_REQUIRE(got != a + b);
+            }
+        }
+        // A wrong length.
+        const auto abc = to_ostream("abc");
+        bytes_ostream out;
+        c.encrypt_ctr({&abc}, out);
+        auto module = to_string(out);
+        auto buf = as_buffer(module + "x");
+        BOOST_REQUIRE_THROW(c.decrypt_ctr(pq::byte_array_view(buf)), malformed_sstable_exception);
+        auto short_buf = as_buffer(module.substr(0, 10));
+        BOOST_REQUIRE_THROW(c.decrypt_ctr(pq::byte_array_view(short_buf)), malformed_sstable_exception);
+    }
+}
+
+// The footer is encrypted and decrypted in pieces.
+SEASTAR_THREAD_TEST_CASE(test_gcm_module_in_pieces) {
+    const pq::file_cipher c(pq::data_key::generate(32));
+    const pq::module_id id{.type = pq::module_type::footer};
+    const auto plain = pattern(300 << 10, 5);
+    bytes_ostream out;
+    pq::gcm_module_encryptor enc(c, id, plain.size(), out);
+    for (size_t pos = 0; pos < plain.size(); pos += 1000) {
+        const auto piece = plain.substr(pos, 1000);
+        enc.update(bytes_view(reinterpret_cast<const int8_t*>(piece.data()), piece.size()), out);
+    }
+    enc.finish(out);
+    const auto module = to_string(out);
+    BOOST_REQUIRE_EQUAL(module.size(), plain.size() + pq::gcm_module_overhead);
+    BOOST_REQUIRE_EQUAL(decrypt_gcm(c, id, module), plain);
+
+    auto as_bytes = [] (std::string_view s) { return bytes_view(reinterpret_cast<const int8_t*>(s.data()), s.size()); };
+    auto decrypt_in_pieces = [&] (const std::string& m, std::string& result) {
+        pq::gcm_module_decryptor dec(c, id, as_bytes(std::string_view(m).substr(4, 12)));
+        const auto ciphertext = std::string_view(m).substr(16, m.size() - 32);
+        result.assign(ciphertext.size(), '\0');
+        for (size_t pos = 0; pos < ciphertext.size(); pos += 777) {
+            const auto piece = ciphertext.substr(pos, 777);
+            dec.update(as_bytes(piece), reinterpret_cast<int8_t*>(result.data() + pos));
+        }
+        return dec.finish(as_bytes(std::string_view(m).substr(m.size() - 16)));
+    };
+    std::string result;
+    BOOST_REQUIRE(decrypt_in_pieces(module, result));
+    BOOST_REQUIRE_EQUAL(result, plain);
+    auto damaged = module;
+    damaged[100] ^= 1;
+    BOOST_REQUIRE(!decrypt_in_pieces(damaged, result));
+}
+
+SEASTAR_THREAD_TEST_CASE(test_file_crypto_metadata_round_trip) {
+    std::vector<pq::file_crypto_metadata> cases{
+        {.algorithm = {.k = pq::encryption_algorithm::kind::aes_gcm_ctr_v1, .aad_file_unique = "12345678"}, .key_metadata = "{\"k\": 1}"},
+        {.algorithm = {.k = pq::encryption_algorithm::kind::aes_gcm_v1, .aad_prefix = "p", .aad_file_unique = "u", .supply_aad_prefix = true}},
+        {.algorithm = {.k = pq::encryption_algorithm::kind::aes_gcm_ctr_v1}},
+    };
+    for (const auto& m : cases) {
+        bytes_ostream out;
+        pq::write_file_crypto_metadata(m, out);
+        // The encrypted FileMetaData follows.
+        const auto input = to_string(out) + "module";
+        thrift::decoder d(as_span(input));
+        BOOST_REQUIRE(pq::parse_file_crypto_metadata(d) == m);
+        BOOST_REQUIRE_EQUAL(d.remaining(), 6);
+    }
+    // An unknown algorithm is kept by its id. No member, and two members, are malformed.
+    auto unknown = encode([] (thrift::encoder& e) {
+        e.begin_struct();
+        e.begin_struct_field(1);
+        e.begin_struct_field(9);
+        e.write_i32_field(1, 1);
+        e.end_struct();
+        e.end_struct();
+        e.end_struct();
+    });
+    thrift::decoder d(as_span(unknown));
+    BOOST_REQUIRE(int(pq::parse_file_crypto_metadata(d).algorithm.k) == 9);
+    auto none = encode([] (thrift::encoder& e) {
+        e.begin_struct();
+        e.begin_struct_field(1);
+        e.end_struct();
+        e.end_struct();
+    });
+    thrift::decoder d2(as_span(none));
+    BOOST_REQUIRE_THROW(pq::parse_file_crypto_metadata(d2), malformed_sstable_exception);
+    auto two = encode([] (thrift::encoder& e) {
+        e.begin_struct();
+        e.begin_struct_field(1);
+        e.begin_struct_field(1);
+        e.end_struct();
+        e.begin_struct_field(2);
+        e.end_struct();
+        e.end_struct();
+        e.end_struct();
+    });
+    thrift::decoder d3(as_span(two));
+    BOOST_REQUIRE_THROW(pq::parse_file_crypto_metadata(d3), malformed_sstable_exception);
+}
+
+// The footer parser rejects the parts of modular encryption that our files
+// do not use: the plaintext footer mode, and column keys, whose metadata is
+// encrypted separately.
+SEASTAR_THREAD_TEST_CASE(test_file_metadata_rejects_other_encryption) {
+    auto footer_with = [] (std::function<void(thrift::encoder&)> extra) {
+        return encode([&] (thrift::encoder& e) {
+            e.begin_struct();
+            e.write_i32_field(1, 2);
+            e.write_list_field(2, thrift::type::struct_, 0);
+            e.write_i64_field(3, 0);
+            e.write_list_field(4, thrift::type::struct_, 0);
+            extra(e);
+            e.end_struct();
+        });
+    };
+    BOOST_REQUIRE_NO_THROW(parse_footer(footer_with([] (thrift::encoder&) {}), 5));
+    for (int16_t id : {8, 9}) {
+        auto input = footer_with([id] (thrift::encoder& e) {
+            e.begin_struct_field(id);
+            e.end_struct();
+        });
+        BOOST_REQUIRE_THROW(parse_footer(input, 5), malformed_sstable_exception);
+    }
+
+    // A column chunk with encrypted metadata.
+    pq::file_metadata md = make_file_metadata(1);
+    auto input = to_string(pq::serialize_file_metadata(md));
+    BOOST_REQUIRE(parse_footer(input, 5).row_groups[0].columns[3].crypto == pq::column_crypto::footer_key);
+    BOOST_REQUIRE(!parse_footer(input, 5).row_groups[0].columns[2].crypto);
+    // A footer with one row group of one chunk, which has the fields that `extra` writes.
+    auto footer_with_chunk = [] (std::function<void(thrift::encoder&)> extra) {
+        return encode([&] (thrift::encoder& e) {
+            e.begin_struct();
+            e.write_i32_field(1, 2);
+            e.write_list_field(2, thrift::type::struct_, 2);
+            e.begin_struct();
+            e.write_binary_field(4, "schema");
+            e.write_i32_field(5, 1);
+            e.end_struct();
+            e.begin_struct();
+            e.write_i32_field(1, int32_t(pq::physical_type::int32));
+            e.write_i32_field(3, int32_t(pq::repetition_type::optional));
+            e.write_binary_field(4, "a");
+            e.end_struct();
+            e.write_i64_field(3, 1);
+            e.write_list_field(4, thrift::type::struct_, 1);
+            e.begin_struct();
+            e.write_list_field(1, thrift::type::struct_, 1);
+            e.begin_struct();
+            e.write_i64_field(2, 0);
+            extra(e);
+            e.end_struct();
+            e.write_i64_field(2, 0);
+            e.write_i64_field(3, 1);
+            e.end_struct();
+            e.end_struct();
+        });
+    };
+    // ColumnMetaData encrypted with a column key.
+    BOOST_REQUIRE_THROW(parse_footer(footer_with_chunk([] (thrift::encoder& e) {
+        e.write_binary_field(9, "ciphertext");
+    }), 5), malformed_sstable_exception);
+    // ColumnCryptoMetaData without a member.
+    BOOST_REQUIRE_THROW(parse_footer(footer_with_chunk([] (thrift::encoder& e) {
+        e.begin_struct_field(8);
+        e.end_struct();
+    }), 5), malformed_sstable_exception);
 }
