@@ -422,24 +422,32 @@ Read-ahead keeps compaction, repair, and streaming bound by throughput, as the s
 
 ### Encryption at rest
 
-- The existing file-level encryption is kept, unchanged.
-  It wraps each component file below the sstable code, so the Parquet reader and writer see plaintext and need no extra code.
-- For an encrypted table, the Data file on disk is not a Parquet file.
+- The cluster config option `parquet_encryption` chooses how encryption at rest encrypts the Data file of a Parquet sstable of an encrypted table: `modular` (the default) or `file`.
+  Every path that writes a new sstable follows it, and nothing falls back from one scheme to the other.
+  All other components keep the existing file-level encryption.
+- With `file`, file-level encryption wraps the Data file below the sstable code, so the Parquet reader and writer see plaintext.
+  The Data file on disk is not a Parquet file.
   Its plaintext is one, and the conformance assumption applies to the plaintext.
-- The codec implements Parquet modular encryption (PME), so that a standard tool with the keys can read the Data file in place.
+- With `modular`, the codec encrypts the Data file with Parquet modular encryption (PME), so that a standard tool with the keys can read the Data file in place.
   It uses `AES_GCM_CTR_V1`, an encrypted footer, and one data key for the footer and every column (`sstables/parquet/encryption.hh`, `docs/dev/sstable-parquet-format.md` section 3.11).
   PME binds each column chunk to the position of its leaf in the file's schema.
   The flat schema in activation order, and the writer's whole-unit mode, make the position of a leaf final when its first chunk is written.
   Arrow reads our encrypted files with the data key as the footer key.
-- Nothing enables PME yet.
-  `sstable::set_parquet_encryption()` gives the codec the data key and the key metadata, for the writer and for opening the sstable.
-  The encryption extension will set it, choose between PME and file-level encryption with a cluster config option, keep the wrapped key in `Scylla.db`, and carry the key across streaming.
+- The encryption extension supplies the data key through two hooks of `file_io_extension`, so that `sstables/` does not depend on `ent/`.
+  The writer asks for the encryption before it creates any file, and opening asks for the key before it reads the footer.
+  The extension derives a key-encryption key from the table's key with HKDF, which works for every key provider and cipher.
+  It stores the wrapped data key in the `scylla_parquet_dek` attribute of `Scylla.db`, which Scylla reads, and in the file's key metadata, for outside readers (`ent/encryption/parquet_encryption.hh`, `docs/dev/sstable-parquet-format.md` section 3.11).
+  The user documentation shows a `KmsClient` for Arrow, and a cluster test reads a node's Data file with Arrow.
+- Not done yet: carrying the key when files move as they are (tablet file streaming, restore, object storage), and a receiver without encryption, which keeps the data key unwrapped.
+  The attribute reserves that form, and opening reads it.
+  Also not done: checks that DuckDB and parquet-java read our files.
 - The writer keeps an encrypted file within the limits of PME (`writer.hh`, `docs/dev/sstable-parquet-format.md` section 3.11).
   Row groups grow with the file, a row group ends at 32767 page sets, and the writer counts its encryptions under the data key.
   Near three quarters of the row groups or of the encryptions, compaction ends the sstable at a partition boundary and continues in a new one.
   Memtable flush, streaming, and repair write a single sstable, and fail with a clear error at the limits, which a file of about 1 TiB of compressed data reaches.
   A schema with more than 32767 leaves cannot be written with PME.
-  The encryption extension will reject such a schema or configuration change.
+  A statement that would make such a table use PME is rejected: a new table, a schema change, turning encryption on, and a change of `parquet_encryption` or `sstable_data_format`.
+  Turning on the node's user encryption in `scylla.yaml` is not checked, so the writer stays the backstop there.
 - No tool writes a decrypted Data file, for now.
   If one is wanted later, the `decompress` operation of `scylla sstable` is the place: it would have to accept a Parquet sstable and copy its plaintext Data file.
 
@@ -799,7 +807,7 @@ Each layer is tested at its own interface, against an oracle that shares no code
 - **Parquet modular encryption for the Data file, in the first version.**
   A standard tool with the keys could open the file directly.
   It needs an encryption layer in the codec and a mapping from our key providers, and the other components would stay on file-level encryption.
-  The codec now implements it, and enabling it is a follow-up (see "Encryption at rest").
+  It was adopted later: the codec implements it, and the encryption extension uses it by default (see "Encryption at rest").
 - **Refusing Parquet on encrypted tables.**
   It excludes every user of encryption.
 - **Parquet for compact storage tables.**
