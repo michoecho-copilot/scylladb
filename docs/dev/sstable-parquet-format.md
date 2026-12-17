@@ -996,6 +996,48 @@ and unwraps the DEK. The copy in the file stays bound to the key of the
 writer. The rewrite of a single component, such as `Statistics.db`, keeps the
 `Scylla.db` attribute and the Data file.
 
+How files move. A copy of an sstable keeps the scheme of its source, and a
+Data file with modular encryption moves byte for byte:
+
+- Tablet file streaming to local disk (`streaming/stream_blob.cc`). The
+  sender sends the Data file as it is on disk. It parses `Scylla.db` and
+  sends only the extension attributes that the file I/O extensions export
+  (`file_io_extension::export_attributes()`). The encryption extension
+  exports `scylla_parquet_dek` with the DEK unwrapped. It takes the DEK from
+  the cipher of the footer summary of the open sstable, so it needs no key
+  lookup. File streaming already sends the other components decrypted, so
+  this exposes nothing new. The DEK is never logged.
+  The receiver's stream sink keeps the received `Scylla.db` in memory. It
+  validates its digest, and has the extensions import the attributes
+  (`file_io_extension::import_attributes()`) before it writes the file. With
+  encryption configured for the table, the encryption extension wraps the
+  DEK under the key with which it encrypts the other components of the
+  sstable. If it cannot resolve that key, the stream fails, and `Scylla.db`
+  is not written. So the unwrapped DEK never reaches the disk of such a
+  node. Without encryption configured, the extension keeps the DEK
+  unwrapped, warns once for the sstable, and counts it in the metric
+  `scylla_encryption_parquet_unwrapped_data_keys`. `nodetool sstableinfo`
+  shows `parquet_data_key: unwrapped`. A Data file with file-level
+  encryption is sent decrypted, as before, and the receiver applies its own
+  settings. `Scylla.db` arrives before the Data file, so the extensions find
+  the DEK when the sink creates the Data file, and do not wrap it.
+- Restore to local disk (`filesystem_storage::clone_from()`). It uses the
+  same stream sink. `Scylla.db` arrives with all its attributes, so the
+  sstable keeps the wrapped DEK and the key of the original sstable. The
+  import keeps a wrapped DEK as it is.
+- A Data file with modular encryption whose `Scylla.db` has no DEK fails to
+  open when the receiver loads the sstable, and the transfer fails.
+- Object storage: tablet migration by reference sharing or server-side copy,
+  and restore. The objects and `Scylla.db` are reused unchanged, and the
+  target resolves the key of the source.
+- Snapshots and backups copy the files as they are on disk. Repair,
+  row-level streaming, and load-and-stream write new files, which follow
+  `parquet_encryption`.
+
+The STREAM_BLOB verb does not change. Modular encryption ships with Parquet
+sstables, so every node that can receive a Parquet sstable imports the
+exported attribute, and no cluster feature guards it.
+
 Arrow 23 reads these files with the DEK as an explicit footer key
 (`test_random_files_encrypted` in `parquet_writer_test.cc`). It reads late
 chunks outside their row group's region, because their offsets and sizes are

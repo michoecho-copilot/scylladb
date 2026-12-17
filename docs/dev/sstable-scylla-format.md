@@ -197,8 +197,18 @@ Without the unwrapped flag, `key` is the wrapped DEK: the nonce (12 bytes),
 the AES-256-GCM ciphertext of the DEK (16, 24, or 32 bytes), and the tag (16
 bytes), under the key-encryption key that HKDF derives from the key of the
 sstable's encryption options and `scylla_key_id`. With the unwrapped flag,
-`key` is the DEK itself. That form is for a node without encryption
-configured for the table that receives the sstable by file streaming.
+`key` is the DEK itself. That form is in the `Scylla.db` that file streaming
+sends, and on a node without encryption configured for the table that
+receives the sstable.
+
+File streaming does not send the extension attributes of `Scylla.db` as they
+are. Each file I/O extension exports the attributes that a copy of the
+sstable needs (`file_io_extension::export_attributes()`), and the sender
+drops the others. The encryption extension exports only `scylla_parquet_dek`,
+in the unwrapped form. The receiver parses the received `Scylla.db` in
+memory, and its extensions import the attributes
+(`file_io_extension::import_attributes()`) before it writes the file
+(`sstable-parquet-format.md`, section 3.11, "How files move").
 
 ## run_identifier subcomponent
 

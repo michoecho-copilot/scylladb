@@ -438,9 +438,13 @@ Read-ahead keeps compaction, repair, and streaming bound by throughput, as the s
   The extension derives a key-encryption key from the table's key with HKDF, which works for every key provider and cipher.
   It stores the wrapped data key in the `scylla_parquet_dek` attribute of `Scylla.db`, which Scylla reads, and in the file's key metadata, for outside readers (`ent/encryption/parquet_encryption.hh`, `docs/dev/sstable-parquet-format.md` section 3.11).
   The user documentation shows a `KmsClient` for Arrow, and a cluster test reads a node's Data file with Arrow.
-- Not done yet: carrying the key when files move as they are (tablet file streaming, restore, object storage), and a receiver without encryption, which keeps the data key unwrapped.
-  The attribute reserves that form, and opening reads it.
-  Also not done: checks that DuckDB and parquet-java read our files.
+- A Data file with PME moves as it is, and keeps its scheme (`docs/dev/sstable-parquet-format.md` section 3.11, "How files move").
+  Tablet file streaming sends its data key unwrapped in the `Scylla.db` that it sends (`file_io_extension::export_attributes()`), and the receiver's extension wraps it under its own key before the sink writes `Scylla.db` (`file_io_extension::import_attributes()`).
+  A receiver without encryption configured for the table keeps the data key unwrapped, warns, and counts it in a metric.
+  Restore to local disk and object storage keep `Scylla.db` and its wrapped data key.
+  A Data file with PME whose `Scylla.db` has no data key fails to open when the receiver loads the sstable, which fails the transfer.
+- DuckDB 2.0.0 does not read our encrypted files: it supports only `AES_GCM_V1`, and we write `AES_GCM_CTR_V1`.
+  Not done: a check with parquet-java, whose jars are not available offline.
 - The writer keeps an encrypted file within the limits of PME (`writer.hh`, `docs/dev/sstable-parquet-format.md` section 3.11).
   Row groups grow with the file, a row group ends at 32767 page sets, and the writer counts its encryptions under the data key.
   Near three quarters of the row groups or of the encryptions, compaction ends the sstable at a partition boundary and continues in a new one.

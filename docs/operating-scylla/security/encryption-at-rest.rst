@@ -2378,6 +2378,36 @@ Parquet key tools. ``kmsInstanceID`` names the key provider (for example ``scyll
      - Read the key's row in ``system_replicated_keys.encrypted_keys`` and decrypt it with the
        system key
 
+Data Files That Move Between Nodes
+=====================================
+
+ScyllaDB moves a Data file with modular encryption as it is. A copy of an SSTable keeps the
+way its Data file is encrypted, whatever the ``parquet_encryption`` of the receiving table.
+
+* Tablet migration with file streaming to local disk sends the data key of the file unwrapped,
+  in the ``Scylla.db`` file of the SSTable, over the internode connection. File streaming
+  already sends the other components decrypted, so this exposes nothing new. Use internode
+  encryption to protect it.
+
+  * If the receiving node has encryption at rest configured for the table, it wraps the data
+    key with its own key for the table before it writes ``Scylla.db``, so the unwrapped key
+    never reaches its disk. If it cannot get that key, the transfer fails.
+  * If the receiving node has no encryption at rest configured for the table, it stores the
+    data key unwrapped in the ``Scylla.db`` file of the SSTable. The other components of such
+    an SSTable are not encrypted either. The node logs a warning for each such SSTable, counts
+    it in the ``scylla_encryption_parquet_unwrapped_data_keys`` metric, and
+    ``nodetool sstableinfo`` shows ``parquet_data_key: unwrapped`` for it. Configure
+    encryption at rest on every node to avoid this.
+
+* A Data file with file-level encryption is decrypted for file streaming. The receiving node
+  encrypts it with its own settings, as every other component.
+* A restore to local disk, and tablet migration and restore on object storage, keep the
+  ``Scylla.db`` file of the SSTable, with its wrapped data key. The node needs the key of the
+  original SSTable, as for every other component.
+* Snapshots and backups copy the files as they are.
+* Repair, row-level streaming, and load-and-stream write new SSTables, which follow
+  ``parquet_encryption``.
+
 Read a Data File with Parquet Tools
 =====================================
 
@@ -2445,7 +2475,11 @@ Limitations:
   ScyllaDB until compaction rewrites it. Until then, the old key still unlocks it.
 * The client obtains the table's key itself. That key also opens the other components and
   the other SSTables under it.
-* Tools that take only a raw footer key, such as DuckDB, need the data key computed by hand.
+* Tools that take only a raw footer key need the data key computed by hand: unwrap
+  ``wrappedDEK`` of the key material with the key-encryption key, with AES-GCM and the
+  decoded ``keyEncryptionKeyID`` as additional authenticated data. DuckDB 2.0.0 cannot read
+  these files even then: it supports only the ``AES_GCM_V1`` algorithm, and ScyllaDB writes
+  ``AES_GCM_CTR_V1``.
 * Parquet modular encryption allows at most 32767 leaf columns in a file. ScyllaDB rejects a
   statement that would make a table with more leaf columns use ``modular``: create the table
   with ``parquet_encryption = 'file'`` instead. Turning on ``user_info_encryption`` for such a
