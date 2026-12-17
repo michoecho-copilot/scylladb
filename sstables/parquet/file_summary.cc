@@ -9,9 +9,12 @@
 #include "sstables/parquet/file_summary.hh"
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <limits>
+#include <vector>
 
+#include <seastar/core/byteorder.hh>
 #include <seastar/core/coroutine.hh>
 #include <seastar/core/fstream.hh>
 #include <seastar/core/thread.hh>
@@ -68,6 +71,9 @@ size_t file_summary::memory_usage() const noexcept {
     for (const auto& kv : _key_value_metadata) {
         r += sizeof(kv) + kv.key.size() + (kv.value ? kv.value->size() : 0);
     }
+    if (_cipher) {
+        r += _cipher->key().size() + _cipher->aad_file_unique().size();
+    }
     return r;
 }
 
@@ -75,6 +81,8 @@ size_t file_summary::memory_usage() const noexcept {
 // invariants of writer.hh.
 class summary_builder final : public file_metadata_visitor {
     file_summary _s;
+    // Whether the footer is encrypted. Then every column uses the footer key.
+    const bool _encrypted;
 
     // The schema tree, while its elements arrive in depth-first order.
     struct frame {
@@ -161,6 +169,8 @@ class summary_builder final : public file_metadata_visitor {
     }
 
 public:
+    explicit summary_builder(bool encrypted) noexcept : _encrypted(encrypted) {}
+
     void on_version(int32_t version) override {
         if (version != 1 && version != 2) {
             malformed(seastar::format("unknown version {}", version));
@@ -235,6 +245,10 @@ public:
         if (!std::ranges::equal(path, leaf.path)) {
             malformed(seastar::format("chunk {} of row group {} does not belong to column {}", column_index, row_group_index, fmt::join(leaf.path, ".")));
         }
+        if (c.crypto != (_encrypted ? std::optional(column_crypto::footer_key) : std::nullopt)) {
+            malformed(seastar::format("a chunk of column {} has crypto metadata {}, the footer is {}encrypted",
+                    fmt::join(leaf.path, "."), c.crypto ? int(*c.crypto) : 0, _encrypted ? "" : "not "));
+        }
         const auto& m = c.meta_data;
         if (m.type != leaf.type) {
             malformed(seastar::format("a chunk of column {} has type {}", fmt::join(leaf.path, "."), int(m.type)));
@@ -294,7 +308,7 @@ public:
         if (_chunks.size() != _s._columns.size()) {
             malformed(seastar::format("row group {} has {} column chunks, the schema has {} columns", g, _chunks.size(), _s._columns.size()));
         }
-        if (g > std::numeric_limits<uint32_t>::max() - 1) {
+        if (g > std::numeric_limits<uint32_t>::max() - 1 || (_encrypted && g > max_module_ordinal)) {
             malformed("too many row groups");
         }
         if (rg.num_rows <= 0 || rg.num_rows > max_offset) {
@@ -383,9 +397,12 @@ public:
         _s._key_value_metadata.push_back(std::move(kv));
     }
 
-    file_summary finish(uint64_t footer_offset, uint32_t footer_crc32) && {
+    file_summary finish(uint64_t footer_offset, uint32_t footer_crc32, std::optional<file_cipher> cipher) && {
         if (!_version_seen || !_root_seen || !_schema_done) {
             malformed("the schema is incomplete");
+        }
+        if (_encrypted && _s._columns.size() > max_module_ordinal + 1) {
+            malformed(seastar::format("an encrypted file has {} leaf columns", _s._columns.size()));
         }
         if (!_chunks.empty()) {
             malformed("column chunks without a row group");
@@ -404,6 +421,7 @@ public:
         }
         _s._footer_offset = footer_offset;
         _s._footer_crc32 = footer_crc32;
+        _s._cipher = std::move(cipher);
         return std::move(_s);
     }
 };
@@ -428,9 +446,111 @@ public:
     }
 };
 
+// The ciphertext of the footer's GCM module, decrypted. It takes the bytes
+// from the decoder of the whole footer, in pieces of at most 64 KiB.
+class decrypting_source final : public thrift::byte_source {
+    thrift::decoder& _in;
+    gcm_module_decryptor& _decryptor;
+    uint64_t _left;
+    std::vector<bytes::value_type> _ciphertext;
+    std::vector<bytes::value_type> _plaintext;
+    static constexpr size_t piece_size = 64 << 10;
+public:
+    decrypting_source(thrift::decoder& in, gcm_module_decryptor& decryptor, uint64_t size)
+        : _in(in), _decryptor(decryptor), _left(size) {}
+
+    std::span<const char> next() override {
+        const size_t n = std::min<uint64_t>(_left, piece_size);
+        if (!n) {
+            return {};
+        }
+        _ciphertext.resize(n);
+        _plaintext.resize(n);
+        _in.read_bytes(reinterpret_cast<char*>(_ciphertext.data()), n);
+        _decryptor.update(bytes_view(_ciphertext.data(), n), _plaintext.data());
+        _left -= n;
+        return {reinterpret_cast<const char*>(_plaintext.data()), n};
+    }
+
+    // Decrypts the rest of the ciphertext, and drops it.
+    void drain() {
+        while (!next().empty()) {
+        }
+    }
+};
+
+// Parses an encrypted footer of `length` bytes: FileCryptoMetaData, then
+// FileMetaData in a GCM module. Only our encryption is supported:
+// AES_GCM_CTR_V1, with aad_file_unique and no AAD prefix. Passes the
+// FileMetaData to `v`, and returns the cipher of the file.
+//
+// The FileMetaData is parsed as it is decrypted, before the tag at the end
+// authenticates it. The parser treats its input as untrusted, and the
+// caller uses the result only once this returns. A wrong key gives
+// garbage, which usually fails to parse. So when the parser fails, the
+// rest of the module is decrypted too, and a failed authentication is
+// reported instead, because it says more.
+file_cipher parse_encrypted_footer(thrift::byte_source& source, uint64_t length, const data_key& key, file_metadata_visitor& v) {
+    thrift::decoder d(source, length);
+    const auto crypto = parse_file_crypto_metadata(d);
+    const auto& alg = crypto.algorithm;
+    if (alg.k != encryption_algorithm::kind::aes_gcm_ctr_v1) {
+        malformed(seastar::format("the file is encrypted with algorithm {}, expected AES_GCM_CTR_V1", int(alg.k)));
+    }
+    if (alg.aad_prefix || alg.supply_aad_prefix.value_or(false)) {
+        malformed("the file is encrypted with an AAD prefix");
+    }
+    if (!alg.aad_file_unique) {
+        malformed("the file is encrypted without aad_file_unique");
+    }
+    file_cipher cipher(key, bytes(reinterpret_cast<const bytes::value_type*>(alg.aad_file_unique->data()), alg.aad_file_unique->size()));
+    if (d.remaining() < gcm_module_overhead) {
+        malformed(seastar::format("the encrypted footer has {} bytes after FileCryptoMetaData", d.remaining()));
+    }
+    std::array<bytes::value_type, module_length_size> length_field;
+    d.read_bytes(reinterpret_cast<char*>(length_field.data()), length_field.size());
+    uint32_t module_length = 0;
+    std::memcpy(&module_length, length_field.data(), sizeof(module_length));
+    module_length = le_to_cpu(module_length);
+    if (module_length != d.remaining()) {
+        malformed(seastar::format("the encrypted footer declares {} bytes, it has {}", module_length, d.remaining()));
+    }
+    std::array<bytes::value_type, module_nonce_size> nonce;
+    d.read_bytes(reinterpret_cast<char*>(nonce.data()), nonce.size());
+    gcm_module_decryptor decryptor(cipher, module_id{.type = module_type::footer}, bytes_view(nonce.data(), nonce.size()));
+    decrypting_source plaintext(d, decryptor, d.remaining() - gcm_tag_size);
+    std::exception_ptr parse_error;
+    try {
+        parse_file_metadata(plaintext, d.remaining() - gcm_tag_size, v);
+    } catch (const malformed_sstable_exception&) {
+        parse_error = std::current_exception();
+        plaintext.drain();
+    }
+    std::array<bytes::value_type, gcm_tag_size> tag;
+    d.read_bytes(reinterpret_cast<char*>(tag.data()), tag.size());
+    if (!decryptor.finish(bytes_view(tag.data(), tag.size()))) {
+        malformed("the footer does not decrypt: the key is wrong, or the footer is damaged");
+    }
+    if (parse_error) {
+        std::rethrow_exception(parse_error);
+    }
+    return cipher;
+}
+
 } // anonymous namespace
 
-future<file_summary> read_file_summary(file f, uint64_t file_size, std::optional<uint32_t> expected_crc32) {
+future<> parse_footer(input_stream<char>& in, uint64_t length, const file_summary& s, file_metadata_visitor& v) {
+    return seastar::async([&in, length, &s, &v] {
+        checksummed_source source(in);
+        if (const auto* cipher = s.cipher()) {
+            parse_encrypted_footer(source, length, cipher->key(), v);
+        } else {
+            parse_file_metadata(source, length, v);
+        }
+    });
+}
+
+future<file_summary> read_file_summary(file f, uint64_t file_size, std::optional<uint32_t> expected_crc32, std::optional<data_key> key) {
     constexpr uint64_t trailer_size = 8;
     if (file_size < magic.size() + trailer_size) {
         malformed(seastar::format("a file of {} bytes is too small", file_size));
@@ -439,8 +559,16 @@ future<file_summary> read_file_summary(file f, uint64_t file_size, std::optional
     if (trailer.size() < trailer_size) {
         malformed("the file is shorter than its declared size");
     }
-    if (std::string_view(trailer.get() + 4, 4) != magic) {
+    const std::string_view trailing_magic(trailer.get() + 4, 4);
+    const bool encrypted = trailing_magic == encrypted_magic;
+    if (!encrypted && trailing_magic != magic) {
         malformed("the file does not end with the Parquet magic bytes");
+    }
+    if (encrypted && !key) {
+        throw encryption_key_error("the Parquet file is encrypted with modular encryption, and no key was given");
+    }
+    if (!encrypted && key) {
+        throw encryption_key_error("the Parquet file is not encrypted, but a key was given");
     }
     uint32_t length;
     std::memcpy(&length, trailer.get(), sizeof(length));
@@ -449,13 +577,18 @@ future<file_summary> read_file_summary(file f, uint64_t file_size, std::optional
     }
     const uint64_t footer_offset = file_size - trailer_size - length;
     auto in = make_file_input_stream(f, footer_offset, length, file_input_stream_options{.buffer_size = 128 * 1024, .read_ahead = 1});
-    summary_builder builder;
+    summary_builder builder(encrypted);
+    std::optional<file_cipher> cipher;
     uint32_t crc = 0;
     std::exception_ptr ex;
     try {
         co_await seastar::async([&] {
             checksummed_source source(in);
-            parse_file_metadata(source, length, builder);
+            if (encrypted) {
+                cipher.emplace(parse_encrypted_footer(source, length, *key, builder));
+            } else {
+                parse_file_metadata(source, length, builder);
+            }
             if (source.bytes != length) {
                 malformed("the footer is truncated");
             }
@@ -471,7 +604,7 @@ future<file_summary> read_file_summary(file f, uint64_t file_size, std::optional
     if (ex) {
         std::rethrow_exception(ex);
     }
-    co_return std::move(builder).finish(footer_offset, crc);
+    co_return std::move(builder).finish(footer_offset, crc, std::move(cipher));
 }
 
 } // namespace sstables::parquet

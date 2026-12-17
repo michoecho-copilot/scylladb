@@ -17,6 +17,11 @@
 // the footer says, which is checksummed, before it is used. Page bodies
 // are checked against their CRC before they are decoded. Any inconsistency
 // raises the malformed sstable error.
+//
+// In a file with modular encryption, the decoders decrypt what they
+// decode, with the cipher of the file summary. A GCM module that does not
+// authenticate raises the malformed sstable error. The CRC of a page covers
+// its encrypted body, and is checked before the body is decrypted.
 
 #include <cstdint>
 #include <limits>
@@ -197,10 +202,21 @@ future<row_group_index> decode_row_group_index(const file_summary& s, uint32_t g
 /// make_row_group_index() of any columns, while the compact form lives.
 size_t row_group_index_decode_memory(const file_summary& s, uint32_t g) noexcept;
 
-/// The largest page header that the parsers accept. The headers of our
-/// writer take less than 100 bytes. The bound keeps a damaged page from
-/// making the decoder, which runs without preemption points, scan the whole
-/// page.
+/// The decryption of a page of an encrypted file: the cipher of the file,
+/// and the ordinals that the AAD of the page header holds, other than the
+/// column ordinal, which is the column's leaf index.
+struct page_decryption {
+    const file_cipher& cipher;
+    uint32_t row_group;
+    /// The index of a data page in its chunk, without the dictionary page.
+    /// Unused for a dictionary page.
+    uint32_t page = 0;
+};
+
+/// The largest plaintext of a page header that the parsers accept. The
+/// headers of our writer take less than 100 bytes. The bound keeps a
+/// damaged page from making the decoder, which runs without preemption
+/// points, scan the whole page.
 inline constexpr uint64_t max_page_header_size = 64 << 10;
 
 /// A page header, and the size that it takes in the file.
@@ -211,9 +227,11 @@ struct page_header_in_file {
 
 /// Parses the header at the start of `page`, which holds at least the
 /// header. The decoders and the verifier (file_verifier.hh) parse headers
-/// with it.
+/// with it. With `decryption`, the header is the GCM module of a data page
+/// header of column `c`, or of a dictionary page header if `dictionary` is
+/// set, and it is decrypted.
 template <FragmentedView View>
-page_header_in_file parse_page_header_in_file(View page);
+page_header_in_file parse_page_header_in_file(View page, leaf_index c, const page_decryption* decryption, bool dictionary);
 
 /// The sanity checks that the reader makes on a page header. A page has no
 /// record of its own beyond its header, so these checks and the checksum are
@@ -222,6 +240,11 @@ page_header_in_file parse_page_header_in_file(View page);
 /// check_page_sizes(): the sizes of a page whose bytes after the header are
 /// `body_size`, and the presence of a checksum.
 void check_page_sizes(const page_header& h, uint64_t body_size);
+/// to_plaintext_sizes(): for a page of an encrypted file whose
+/// check_page_sizes() passed. Its body is a CTR module, so
+/// compressed_page_size counts the overhead of the module. Lowers it to the
+/// size of the plaintext, which the checks below expect.
+void to_plaintext_sizes(page_header& h);
 /// check_page_checksum(): `crc` is the CRC-32 of the bytes after the header.
 /// check_page_sizes() must have passed.
 void check_page_checksum(const page_header& h, uint32_t crc);
@@ -258,11 +281,15 @@ class checked_dictionary_page {
     // The size of the header, at the start of _bytes.
     uint64_t _header_size = 0;
     size_t _decode_memory = 0;
-    friend future<checked_dictionary_page> check_dictionary_page(const leaf_column&, leaf_index, fragmented_temporary_buffer, uint64_t);
+    // Set in an encrypted file, whose page body is a CTR module.
+    const file_cipher* _cipher = nullptr;
+    friend future<checked_dictionary_page> check_dictionary_page(const leaf_column&, leaf_index, fragmented_temporary_buffer, uint64_t,
+            const page_decryption*);
     friend future<any_dictionary> decode_dictionary_page(const leaf_column&, leaf_index, const checked_dictionary_page&, page_compressor&);
 public:
     /// The memory that decode_dictionary_page() allocates: the page body,
-    /// uncompressed, if the page is compressed, and the dictionary.
+    /// decrypted if the file is encrypted, uncompressed if the page is
+    /// compressed, and the dictionary.
     size_t decode_memory() const noexcept { return _decode_memory; }
     /// The page as it was checked.
     const fragmented_temporary_buffer& bytes() const noexcept { return _bytes; }
@@ -271,9 +298,9 @@ public:
 /// Checks the dictionary page of column `c`, which is the whole of `page`.
 /// A page that declares more than `max_uncompressed_size` bytes is
 /// malformed. Yields between the fragments of the page while it computes
-/// the checksum.
+/// the checksum. In an encrypted file, `decryption` must be set.
 future<checked_dictionary_page> check_dictionary_page(const leaf_column& col, leaf_index c, fragmented_temporary_buffer page,
-        uint64_t max_uncompressed_size = std::numeric_limits<uint64_t>::max());
+        uint64_t max_uncompressed_size = std::numeric_limits<uint64_t>::max(), const page_decryption* decryption = nullptr);
 
 /// Decodes a checked dictionary page of column `c`. The dictionary owns a
 /// new copy of the body, so it holds none of the buffers of `page`. Yields
@@ -341,6 +368,9 @@ private:
 
     fragmented_temporary_buffer _page;
     fragmented_temporary_buffer _decompressed;
+    // Whether _page holds the decrypted body of the page, and not the
+    // bytes of the page as fetched.
+    bool _decrypted = false;
     dictionary_ptr _dictionary;
     // The segments, followed by a sentinel that holds the totals.
     utils::chunked_vector<segment> _segments;
@@ -400,12 +430,15 @@ public:
         uint64_t _header_size = 0;
         uint64_t _rows = 0;
         size_t _decode_memory = 0;
+        // Set in an encrypted file, whose page body is a CTR module.
+        const file_cipher* _cipher = nullptr;
         friend class decoded_page;
     public:
         checked_page() = default;
         /// A bound on the memory that decode() allocates, beyond the
-        /// bytes of the page: the decompressed values, the decoded values,
-        /// and the levels. It is exact for the first two.
+        /// bytes of the page: the decrypted body in an encrypted file, the
+        /// decompressed values, the decoded values, and the levels. It is
+        /// exact for the first three.
         size_t decode_memory() const noexcept { return _decode_memory; }
         size_t page_bytes() const noexcept { return _bytes.size_bytes(); }
     };
@@ -423,10 +456,12 @@ public:
     /// size and the entries of the largest chunk of the row group
     /// (file_summary::row_group_entry), so that a damaged header cannot
     /// make it ask for more memory than the chunk needs. The header has no
-    /// checksum, and decode_memory() follows from its entries.
+    /// checksum, and decode_memory() follows from its entries. In an
+    /// encrypted file, `decryption` must be set.
     static future<checked_page> check(const leaf_column& col, leaf_index c, fragmented_temporary_buffer page, uint64_t rows,
             uint64_t max_uncompressed_size = std::numeric_limits<uint64_t>::max(),
-            uint64_t max_values = std::numeric_limits<uint64_t>::max());
+            uint64_t max_values = std::numeric_limits<uint64_t>::max(),
+            const page_decryption* decryption = nullptr);
 
     /// Decodes a checked data page of column `c`. `dict` is the chunk's
     /// dictionary, if it has one.
@@ -496,8 +531,9 @@ public:
     size_t memory_usage() const noexcept;
     /// The part of memory_usage() that holds the bytes of the page as
     /// fetched. A reader that fetches through a file tracked by a reader
-    /// permit has them charged to the permit already.
-    size_t fetched_bytes() const noexcept { return _page.size_bytes(); }
+    /// permit has them charged to the permit already. A page of an encrypted
+    /// file keeps its decrypted body instead, which counts in decode_memory().
+    size_t fetched_bytes() const noexcept { return _decrypted ? 0 : _page.size_bytes(); }
 };
 
 } // namespace sstables::parquet

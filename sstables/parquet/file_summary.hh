@@ -23,6 +23,11 @@
 // A summary is immutable once built and holds no shard-local state, such
 // as lw_shared_ptr. So one shard can own it, for example through a
 // foreign_ptr, and other shards can read it.
+//
+// A file with modular encryption (see writer.hh and encryption.hh) is
+// opened with its data key. The summary keeps the file's cipher, the key
+// and the file AAD, from which the readers of the file decrypt the
+// OffsetIndexes and the pages.
 
 #include <cstdint>
 #include <optional>
@@ -34,6 +39,7 @@
 #include <seastar/core/future.hh>
 #include <seastar/core/sstring.hh>
 
+#include "sstables/parquet/encryption.hh"
 #include "sstables/parquet/metadata.hh"
 #include "utils/chunked_vector.hh"
 #include "utils/small_vector.hh"
@@ -111,6 +117,7 @@ private:
     uint64_t _rows = 0;
     uint64_t _footer_offset = 0;
     uint32_t _footer_crc32 = 0;
+    std::optional<file_cipher> _cipher;
 
     size_t bit_index(uint32_t row_group, leaf_index c) const noexcept {
         return (size_t(row_group) * _columns.size() + c) * 2;
@@ -162,10 +169,16 @@ public:
     /// Whether the chunk is in place, so its row group's OffsetIndex block covers it.
     bool in_place(uint32_t row_group, leaf_index c) const noexcept { return row_group >= _columns[c].first_in_place; }
 
-    /// The offset of the serialized FileMetaData.
+    /// The offset of the footer: the serialized FileMetaData, or in an
+    /// encrypted file, FileCryptoMetaData and the encrypted FileMetaData.
     uint64_t footer_offset() const noexcept { return _footer_offset; }
-    /// The checksum of the serialized FileMetaData (footer_info::crc32).
+    /// The checksum of the footer as it is in the file (footer_info::crc32).
     uint32_t footer_crc32() const noexcept { return _footer_crc32; }
+
+    /// The cipher of a file with modular encryption, or null.
+    const file_cipher* cipher() const noexcept { return _cipher ? &*_cipher : nullptr; }
+    /// The magic bytes at the start and at the end of the file.
+    std::string_view magic_bytes() const noexcept { return _cipher ? encrypted_magic : magic; }
 
     /// An estimate of the memory that the summary holds.
     size_t memory_usage() const noexcept;
@@ -175,11 +188,25 @@ public:
 /// summary. The footer is parsed from an input stream over the end of the
 /// file, so it is never held in memory as a whole.
 ///
-/// If `expected_crc32` is set, it must be the checksum of the serialized
-/// FileMetaData (footer_info::crc32), and a mismatch raises the malformed
+/// If `expected_crc32` is set, it must be the checksum of the footer as it
+/// is in the file (footer_info::crc32), and a mismatch raises the malformed
 /// sstable error. So does a file that does not follow our layout. Without
 /// `expected_crc32`, the caller can compare the summary's footer_crc32()
 /// itself.
-future<file_summary> read_file_summary(file f, uint64_t file_size, std::optional<uint32_t> expected_crc32);
+///
+/// A file with modular encryption needs its data key, `key`. A file whose
+/// footer is encrypted without a key, or a file without encryption with a
+/// key, raises encryption_key_error. A key that does not decrypt the footer
+/// raises the malformed sstable error, because a damaged footer fails the
+/// same way.
+future<file_summary> read_file_summary(file f, uint64_t file_size, std::optional<uint32_t> expected_crc32,
+        std::optional<data_key> key = std::nullopt);
+
+/// Parses the footer of the file that `s` summarizes, and passes it to
+/// `v`. `in` delivers the `length` bytes of the footer, from
+/// s.footer_offset(). An encrypted footer is decrypted with the cipher of
+/// the summary, and authenticated at its end. Runs the parser in a seastar
+/// thread.
+future<> parse_footer(input_stream<char>& in, uint64_t length, const file_summary& s, file_metadata_visitor& v);
 
 } // namespace sstables::parquet

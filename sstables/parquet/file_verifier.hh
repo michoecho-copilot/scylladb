@@ -34,6 +34,10 @@
 // - The checksum of the footer, against the one that the caller expects.
 // - The digest of the whole file, if the caller has one.
 //
+// In a file with modular encryption, the verifier decrypts every page
+// header, every OffsetIndex, and the footer, which authenticates them. It
+// does not decrypt page bodies: their CRCs cover the ciphertext.
+//
 // Page headers carry no checksum. The checks above catch damage to most of
 // their fields. A few fields can change to another valid value that no
 // check catches: the encoding of a page, the split between the definition
