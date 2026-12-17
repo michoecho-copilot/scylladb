@@ -27,6 +27,7 @@
 #include "locator/topology.hh"
 #include "schema/schema_builder.hh"
 #include "service/migration_manager.hh"
+#include "db/cluster_config_manager.hh"
 #include "service/client_state.hh"
 #include "service/query_state.hh"
 #include "service/storage_proxy.hh"
@@ -200,6 +201,9 @@ alter_cluster_config_statement::prepare_schema_mutations(query_processor& qp, se
         // apply, so neither validate() nor the read barrier alone sees the last committed list.
         co_await qp.refresh_cluster_config();
         validate_object_storage_endpoints_update(qp, *_value);
+    }
+    if (_scope == scope::cluster) {
+        co_await service::validate_parquet_encryption_config_changes(qp.proxy(), {db::pending_config_change{.config_name = _config_name, .value = _value}});
     }
 
     mc.add_mutations(co_await make_mutations(qp, state, mc.write_timestamp()));

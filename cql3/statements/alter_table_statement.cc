@@ -25,6 +25,7 @@
 #include "index/secondary_index_manager.hh"
 #include "prepared_statement.hh"
 #include "service/migration_manager.hh"
+#include "db/cluster_config_manager.hh"
 #include "service/storage_proxy.hh"
 #include "mutation/timestamp.hh"
 #include "validation.hh"
@@ -630,6 +631,9 @@ alter_table_statement::prepare_schema_mutations(query_processor& qp, const query
     // config write remains out-of-band and does not affect that version, per the design's
     // Schema-Backed Ownership rules.
     std::optional<mutation> config_mutation;
+    // The table-scope config changes, against which the table and its views
+    // are validated.
+    std::vector<db::pending_config_change> config_changes;
 
     if (_type == type::opts && _properties) {
         auto schema_extensions = _properties->make_schema_extensions(db.extensions());
@@ -639,6 +643,11 @@ alter_table_statement::prepare_schema_mutations(query_processor& qp, const query
 
         if (has_config_props) {
             validate_altered_table(db);
+            for (auto& [name, value] : _properties->get_config_updates(db.features())) {
+                config_changes.push_back(db::pending_config_change{
+                    .config_name = name, .keyspace_name = keyspace(), .table_name = column_family(), .value = std::move(value)});
+            }
+            co_await service::validate_parquet_encryption_config_changes(qp.proxy(), config_changes);
             // The mutation is an incremental update of the stored `configs` map (a live
             // cell per assigned key, a per-key tombstone per removed key), so the currently
             // stored map does not need to be read here.
@@ -667,7 +676,7 @@ alter_table_statement::prepare_schema_mutations(query_processor& qp, const query
     }
 
     auto [s, view_updates] = prepare_schema_update(db, options);
-    auto m = co_await service::prepare_column_family_update_announcement(qp.proxy(), std::move(s), std::move(view_updates), ts);
+    auto m = co_await service::prepare_column_family_update_announcement(qp.proxy(), std::move(s), std::move(view_updates), ts, std::move(config_changes));
     if (config_mutation) {
         m.push_back(std::move(*config_mutation));
     }

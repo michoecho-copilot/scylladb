@@ -18,8 +18,10 @@
 #include <seastar/core/on_internal_error.hh>
 
 #include "db/marshal/type_parser.hh"
+#include "encoding_stats.hh"
 #include "schema/schema.hh"
 #include "sstables/parquet/writer.hh"
+#include "sstables/serialization_header_builder.hh"
 #include "sstables/types.hh"
 #include "types/list.hh"
 #include "types/map.hh"
@@ -562,6 +564,10 @@ std::vector<sstring> key_parquet_names(const ::schema& s) {
         r.push_back(parquet_name(c.name()));
     }
     return r;
+}
+
+uint64_t declared_leaves(const ::schema& s) {
+    return table_mapping::from_header(make_serialization_header(s, encoding_stats{}), key_parquet_names(s)).get_schema().columns();
 }
 
 } // namespace sstables::parquet

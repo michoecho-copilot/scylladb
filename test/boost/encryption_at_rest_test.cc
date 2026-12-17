@@ -57,6 +57,8 @@
 #include "sstables/sstables.hh"
 #include "sstables/sstables_manager.hh"
 #include "sstables/parquet/encryption.hh"
+#include "sstables/parquet/mapping.hh"
+#include "schema/schema_builder.hh"
 #include "compaction/compaction_manager.hh"
 #include "tasks/types.hh"
 #include "cql3/untyped_result_set.hh"
@@ -1181,6 +1183,120 @@ SEASTAR_TEST_CASE(test_parquet_sstables_replicated_provider) {
         .extra_yaml = fmt::format("system_key_directory: {}", sysdir.string()),
         .kms_instance_id = "scylla:replicated",
     }, parquet_encryption_scheme::modular, parquet_encryption_scheme::file);
+}
+
+namespace {
+
+// The schema of `ks.<name>`: an int partition key and `columns` int columns.
+schema_ptr int_columns_schema(std::string_view name, unsigned columns) {
+    schema_builder b(this_smp_shard_count(), "ks", name);
+    b.with_column("pk", int32_type, column_kind::partition_key);
+    for (unsigned i = 0; i < columns; ++i) {
+        b.with_column(to_bytes(fmt::format("c{}", i)), int32_type);
+    }
+    return b.build();
+}
+
+// The CREATE TABLE statement of int_columns_schema(`name`, `columns`).
+std::string create_int_columns_table(std::string_view name, unsigned columns, std::string_view with = {}) {
+    std::string cql = fmt::format("CREATE TABLE ks.{} (pk int PRIMARY KEY", name);
+    for (unsigned i = 0; i < columns; ++i) {
+        fmt::format_to(std::back_inserter(cql), ", c{} int", i);
+    }
+    cql += ")";
+    if (!with.empty()) {
+        fmt::format_to(std::back_inserter(cql), " WITH {}", with);
+    }
+    return cql;
+}
+
+} // anonymous namespace
+
+// Parquet modular encryption allows at most 32767 leaf columns. A table with
+// more cannot be written, so a statement that would make such a table use
+// modular encryption is rejected: a new table, a schema change that adds
+// columns, turning encryption on, and a change of `parquet_encryption` or
+// `sstable_data_format` at the table, keyspace, and cluster scopes. A
+// statement that keeps the table within the limits, or one that does not
+// make the table break them, is accepted.
+SEASTAR_TEST_CASE(test_parquet_modular_encryption_leaf_limit) {
+    tmpdir tmp;
+    auto ext = std::make_shared<db::extensions>();
+    auto cfg = seastar::make_shared<db::config>(ext);
+    cfg->data_file_directories({tmp.path().string()});
+    {
+        boost::program_options::options_description desc;
+        boost::program_options::options_description_easy_init init(&desc);
+        configurable::append_all(*cfg, init);
+    }
+    cql_test_config test_cfg(cfg);
+    test_cfg.test_sstable_data_format_default = "parquet";
+    const auto encryption = fmt::format("scylla_encryption_options = {{{}}}", local_key_options(tmp.path() / "secret_key"));
+
+    // The smallest number of int columns with more leaves than allowed.
+    const uint64_t max_leaves = 32767;
+    const auto base = sstables::parquet::declared_leaves(*int_columns_schema("t", 0));
+    const auto per_column = sstables::parquet::declared_leaves(*int_columns_schema("t", 1)) - base;
+    const unsigned too_many = (max_leaves - base) / per_column + 1;
+    BOOST_REQUIRE_GT(sstables::parquet::declared_leaves(*int_columns_schema("t", too_many)), max_leaves);
+    BOOST_REQUIRE_LE(sstables::parquet::declared_leaves(*int_columns_schema("t", too_many - 1)), max_leaves);
+
+    co_await do_with_cql_env_thread([&] (cql_test_env& env) {
+        auto rejected = [&env] (std::string_view cql) {
+            BOOST_REQUIRE_EXCEPTION(env.execute_cql(cql).get(), exceptions::configuration_exception,
+                    exception_predicate::message_contains("Parquet modular encryption allows at most 32767"));
+        };
+        auto accepted = [&env] (std::string_view cql) {
+            env.execute_cql(cql).get();
+        };
+
+        // A new table.
+        accepted(create_int_columns_table("fits", too_many - 1, encryption));
+        rejected(create_int_columns_table("wide", too_many, encryption));
+        accepted(create_int_columns_table("wide", too_many, encryption + " AND parquet_encryption = 'file'"));
+        accepted(create_int_columns_table("native", too_many, encryption + " AND sstable_data_format = 'native'"));
+        accepted(create_int_columns_table("plain", too_many));
+
+        // A schema change that adds a column.
+        rejected("ALTER TABLE ks.fits ADD extra int");
+
+        // Turning encryption on.
+        rejected(fmt::format("ALTER TABLE ks.plain WITH {}", encryption));
+        accepted(fmt::format("ALTER TABLE ks.plain WITH {} AND parquet_encryption = 'file'", encryption));
+
+        // The options at the table scope.
+        rejected("ALTER TABLE ks.wide WITH parquet_encryption = 'modular'");
+        rejected("ALTER TABLE ks.wide WITH parquet_encryption = NULL");
+        rejected("ALTER TABLE ks.native WITH sstable_data_format = 'parquet'");
+        rejected("ALTER TABLE ks.native WITH sstable_data_format = NULL");
+
+        // The options at the keyspace and cluster scopes. A table value
+        // overrides them.
+        accepted("ALTER TABLE ks.native WITH sstable_data_format = NULL AND parquet_encryption = 'file'");
+        accepted("ALTER KEYSPACE ks WITH parquet_encryption = 'file'");
+        accepted("ALTER TABLE ks.wide WITH parquet_encryption = NULL");
+        rejected("ALTER KEYSPACE ks WITH parquet_encryption = 'modular'");
+        rejected("ALTER KEYSPACE ks WITH parquet_encryption = NULL");
+        accepted("ALTER CLUSTER WITH parquet_encryption = 'file'");
+        accepted("ALTER KEYSPACE ks WITH parquet_encryption = NULL");
+        rejected("ALTER CLUSTER WITH parquet_encryption = 'modular'");
+        rejected("ALTER CLUSTER WITH parquet_encryption = NULL");
+        accepted("ALTER CLUSTER WITH sstable_data_format = 'native'");
+        accepted("ALTER CLUSTER WITH parquet_encryption = NULL");
+        rejected("ALTER CLUSTER WITH sstable_data_format = 'parquet'");
+        accepted("ALTER CLUSTER WITH parquet_encryption = 'file'");
+        accepted("ALTER CLUSTER WITH sstable_data_format = NULL");
+
+        // The tables within the limits work.
+        accepted("INSERT INTO ks.wide (pk, c0) VALUES (1, 1)");
+        accepted("INSERT INTO ks.fits (pk, c0) VALUES (1, 1)");
+        env.db().invoke_on_all([] (replica::database& db) -> future<> {
+            co_await db.flush("ks", "wide");
+            co_await db.flush("ks", "fits");
+        }).get();
+        assert_that(env.execute_cql("SELECT c0 FROM ks.fits WHERE pk = 1").get()).is_rows().with_rows({{int32_type->decompose(1)}});
+        assert_that(env.execute_cql("SELECT c0 FROM ks.wide WHERE pk = 1").get()).is_rows().with_rows({{int32_type->decompose(1)}});
+    }, test_cfg, {}, cql_test_init_configurables{ *ext });
 }
 
 static const timeout_config rkp_db_timeout_config {

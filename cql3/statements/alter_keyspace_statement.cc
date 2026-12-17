@@ -21,6 +21,7 @@
 #include "prepared_statement.hh"
 #include <seastar/coroutine/exception.hh>
 #include "service/migration_manager.hh"
+#include "db/cluster_config_manager.hh"
 #include "service/storage_proxy.hh"
 #include "service/topology_mutation.hh"
 #include "db/system_keyspace.hh"
@@ -178,6 +179,13 @@ cql3::statements::alter_keyspace_statement::prepare_schema_mutations(query_proce
         // registry-backed config keys, so config properties combined with it would be
         // dropped silently. Every other mix of config and legacy properties resolves
         // synchronously below, where as_ks_metadata_update() folds the config updates in.
+        if (has_config_props) {
+            std::vector<db::pending_config_change> config_changes;
+            for (auto& [name, value] : _attrs->get_keyspace_config_updates(qp.proxy().features())) {
+                config_changes.push_back(db::pending_config_change{.config_name = name, .keyspace_name = _name, .value = std::move(value)});
+            }
+            co_await service::validate_parquet_encryption_config_changes(qp.proxy(), std::move(config_changes));
+        }
         if (has_config_props && changes_tablets(qp)) {
             throw exceptions::invalid_request_exception(
                     "Cannot combine cluster-config keyspace properties with a tablets replication-factor "

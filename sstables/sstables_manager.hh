@@ -43,6 +43,7 @@ class large_data_handler;
 class corrupt_data_handler;
 class config;
 class cluster_config_manager;
+struct pending_config_change;
 
 }   // namespace db
 
@@ -404,6 +405,25 @@ public:
     // the tunables above. The sstable reader calls it when a sequential read
     // starts, so a change takes effect on the next read.
     uint64_t parquet_max_streamed_row_group_size(const schema& s) const;
+    // The limits of Parquet modular encryption for a table. A table whose new
+    // sstables would have a Parquet Data file that a file I/O extension
+    // encrypts with modular encryption must have at most 32767 leaves. The
+    // writer of a Data file with more would fail, so every flush and
+    // compaction of the table would. A statement that creates or changes a
+    // table, its encryption, or the `sstable_data_format` or
+    // `parquet_encryption` option validates the result before it takes
+    // effect. `changes` are the changes of cluster config options that the
+    // statement makes, which the check applies first. Each function throws
+    // exceptions::configuration_exception if it rejects the result.
+    //
+    // For a new table with schema `s`.
+    void validate_parquet_encryption(const schema& s, const std::vector<db::pending_config_change>& changes) const;
+    void validate_parquet_encryption(const schema& s) const;
+    // For a change of a table from schema `old_s` to schema `s`, which may
+    // be the same. It rejects only a change that breaks the limits: a table
+    // that was past them before, for example after the node's user
+    // encryption was turned on, can still change in other ways.
+    void validate_parquet_encryption_change(const schema& old_s, const schema& s, const std::vector<db::pending_config_change>& changes) const;
     const config& get_config() const noexcept { return _config; }
 
     // The writer memory budget of the Parquet writers.
@@ -609,6 +629,8 @@ private:
     // The part of choose_sstable_version() that decides whether the table
     // gets Parquet.
     bool table_uses_parquet(const schema& s) const;
+    // What validate_parquet_encryption() rejects, if anything.
+    std::optional<sstring> parquet_encryption_problem(const schema& s, std::span<const db::pending_config_change> changes) const;
 
     void add(sstable* sst);
     // Transition the sstable to the "inactive" state. It has no

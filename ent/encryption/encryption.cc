@@ -895,22 +895,25 @@ public:
         co_return true;
     }
 
-    // The schema extension that encrypts the new components of `sst`: the
-    // table's, or the node's user encryption.
-    shared_ptr<encryption_schema_extension> write_extension(const sstables::sstable& sst) const {
-        auto s = sst.get_schema();
-        auto e = s->extensions().find(encryption_attribute);
+    // The schema extension that encrypts the new components of a table with
+    // schema `s`: the table's, or the node's user encryption.
+    shared_ptr<encryption_schema_extension> write_extension(const schema& s) const {
+        auto e = s.extensions().find(encryption_attribute);
         // #4844 - don't allow schema encryption to be used for writing
         // iff it is disallowed by config -> placeholder here
         // (See schema_tables.cc::prepare_builder_from_table_row - if an extension
         //  is unavailable/non-creatable at load time a dummy object is inserted
         // )
-        if (e != s->extensions().end() && !e->second->is_placeholder()) {
+        if (e != s.extensions().end() && !e->second->is_placeholder()) {
             return static_pointer_cast<encryption_schema_extension>(e->second);
-        } else if (!is_system_keyspace(s->ks_name())) {
+        } else if (!is_system_keyspace(s.ks_name())) {
             return _ctxt->get_global_user_encryption();
         }
         return {};
+    }
+
+    bool encrypts_parquet_data_file(const schema& s) const override {
+        return bool(write_extension(s));
     }
 
     struct write_key {
@@ -923,7 +926,7 @@ public:
     // the sstable is encrypted. Records the encryption options and the key
     // ID in Scylla.db, and `type` among the encrypted components.
     future<std::optional<write_key>> key_for_write(const sstables::sstable& sst, sstables::component_type type) {
-        auto esx = write_extension(sst);
+        auto esx = write_extension(*sst.get_schema());
         if (esx) {
             auto& sc = sst.get_shared_components();
             if (!sc.scylla_metadata) {
