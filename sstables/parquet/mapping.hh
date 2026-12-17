@@ -78,8 +78,8 @@
 //
 // Absent leaves. Any leaf that is null in the whole file, except a key
 // column, may be absent from the file's schema. The writer leaves it out
-// unless it keeps whole units (writer_config::whole_units) and the leaf's
-// unit is in the file. Without whole units, a leaf that first has content
+// unless it keeps whole units (writer_config::whole_units, which modular
+// encryption implies) and the leaf's unit is in the file. Without whole units, a leaf that first has content
 // after its unit is in the file goes among its unit's leaves. The reader
 // treats an absent leaf as entirely null. A group without leaves is absent
 // as well.
