@@ -740,12 +740,16 @@ struct parquet_data_file_metadata {
     // all rows, of each value's plain size. It is the logical size of the
     // data, close to the uncompressed size of an `mx` Data file.
     uint64_t raw_size;
-    // The size of the Data file. For an encrypted sstable, it is the size of
-    // the plaintext.
+    // The size of the Data file as the Parquet codec wrote it. With
+    // file-level encryption, that is the size of the plaintext. Parquet
+    // modular encryption encrypts inside the file, so then it is the size
+    // on disk.
     uint64_t file_size;
-    // The size and the CRC-32 (crc32_utils) of the serialized Parquet
-    // FileMetaData. They do not cover the footer length and the magic bytes
-    // that follow the FileMetaData at the end of the file.
+    // The size and the CRC-32 (crc32_utils) of the footer as the codec wrote
+    // it: the serialized Parquet FileMetaData, or with modular encryption,
+    // FileCryptoMetaData and the encrypted FileMetaData. They do not cover
+    // the footer length and the magic bytes that follow the footer at the
+    // end of the file.
     uint64_t footer_size;
     uint32_t footer_crc32;
 

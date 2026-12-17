@@ -91,6 +91,7 @@ class writer;
 
 namespace parquet {
 class sstable_read_state;
+struct file_encryption;
 }
 
 namespace fs = std::filesystem;
@@ -459,6 +460,16 @@ public:
         sstring codec;
     };
     std::optional<parquet_compression_info> get_parquet_compression() const;
+    // Parquet modular encryption of the Data file (has_parquet_data_file(),
+    // see sstables/parquet/encryption.hh). Set it before the sstable is
+    // written or opened. The writer encrypts the Data file with its key and
+    // stores its key metadata in the file. Opening decrypts the Data file
+    // with its key, and ignores the key metadata. Without it, the writer
+    // does not encrypt, and an sstable whose Data file is encrypted does not
+    // open.
+    // FIXME: the encryption extension should set it.
+    void set_parquet_encryption(parquet::file_encryption e);
+    const parquet::file_encryption* get_parquet_encryption() const noexcept { return _parquet_encryption.get(); }
     // The Data file, for a read that tracks its buffers with `permit`, and
     // traces its reads with `trace_state`.
     file make_data_file_for_read(reader_permit permit, tracing::trace_state_ptr trace_state) const;
@@ -666,6 +677,8 @@ private:
     std::optional<trie::bti_partitions_db_footer> _partitions_db_footer;
     // Set for a Parquet Data file once it is open. See open_parquet_data_file().
     seastar::shared_ptr<parquet::sstable_read_state> _parquet;
+    // See set_parquet_encryption().
+    seastar::shared_ptr<const parquet::file_encryption> _parquet_encryption;
     file _rows_file;
     seastar::shared_ptr<cached_file> _cached_rows_file;
     uint64_t _data_file_size;

@@ -90,6 +90,7 @@
 #include "readers/mutation_source.hh"
 #include "readers/reversing.hh"
 #include "sstables/parquet/compression.hh"
+#include "sstables/parquet/encryption.hh"
 #include "sstables/parquet/file_summary.hh"
 #include "sstables/parquet/file_verifier.hh"
 #include "sstables/parquet/stats.hh"
@@ -2262,13 +2263,23 @@ future<> sstable::open_parquet_data_file() {
     // Another shard may have read the footer already. Then the components
     // are that shard's, and they are only read here.
     if (!_components->parquet_summary) {
+        std::optional<parquet::data_key> key;
+        if (_parquet_encryption) {
+            key = _parquet_encryption->key;
+        }
         // With ignore_component_digest_mismatch, a footer checksum mismatch
         // is a warning, as a digest mismatch of another component is.
         std::optional<uint32_t> expected_crc32;
         if (!_ignore_component_digest_mismatch) {
             expected_crc32 = entry->footer_crc32;
         }
-        auto summary = co_await parquet::read_file_summary(_data_file, _data_file_size, expected_crc32);
+        std::optional<parquet::file_summary> read;
+        try {
+            read = co_await parquet::read_file_summary(_data_file, _data_file_size, expected_crc32, std::move(key));
+        } catch (const parquet::encryption_key_error& e) {
+            throw parquet::encryption_key_error(seastar::format("{}: {}", filename(component_type::Data), e.what()));
+        }
+        auto summary = std::move(*read);
         if (summary.footer_crc32() != entry->footer_crc32) {
             sstlog.warn("footer checksum mismatch in {}: expected {:#x}, computed {:#x}",
                     filename(component_type::Data), entry->footer_crc32, summary.footer_crc32());
@@ -2296,6 +2307,10 @@ parquet::sstable_read_state& sstable::get_parquet_read_state() const {
         on_internal_error(sstlog, fmt::format("sstable {} has no open Parquet Data file", get_filename()));
     }
     return *_parquet;
+}
+
+void sstable::set_parquet_encryption(parquet::file_encryption e) {
+    _parquet_encryption = seastar::make_shared<const parquet::file_encryption>(std::move(e));
 }
 
 shareable_components::shareable_components() = default;
