@@ -1644,6 +1644,28 @@ public:
     virtual bool encrypts_parquet_data_file(const schema& s) const {
         return false;
     }
+
+    // Moving the files of an sstable as they are (sstable_stream_source and
+    // sstable_stream_sink). The extension attributes of Scylla.db can refer
+    // to the keys and settings of the node that wrote them, so file
+    // streaming does not send them as they are.
+
+    // For file streaming from this node: copies to `exported` the attributes
+    // in `attrs` that a copy of `sst` needs on the receiving node, in the
+    // form that import_attributes() takes. `attrs` are the extension
+    // attributes of the Scylla.db of `sst` that is being sent. The sender
+    // sends only the exported attributes. The default exports none. An
+    // extension throws if it cannot export what the copy needs, which fails
+    // the stream. Never log keys.
+    virtual future<> export_attributes(const sstable& sst, const scylla_metadata::extension_attributes& attrs,
+            scylla_metadata::extension_attributes& exported);
+    // For an sstable received by file streaming or restored to local disk:
+    // the shared components of `sst` hold the received Scylla.db. The
+    // extension converts its attributes in it into the form in which this
+    // node keeps them. The stream sink calls it before it writes Scylla.db,
+    // so the attributes that export_attributes() made never reach the disk
+    // unless this hook keeps them. A throw fails the transfer.
+    virtual future<> import_attributes(const sstable& sst);
 };
 
 // safely removes the table directory.

@@ -75,6 +75,7 @@
 // write() needs the serialization templates.
 #include "sstables/writer.hh"
 #include "test/lib/eventually.hh"
+#include "test/lib/exception_utils.hh"
 #include "test/lib/log.hh"
 #include "test/lib/memory_file.hh"
 #include "test/lib/mutation_reader_assertions.hh"
@@ -3243,13 +3244,18 @@ namespace {
 // A file I/O extension that encrypts the Data file of every Parquet sstable
 // with modular encryption when the writer chooses `modular`, with one key,
 // and that wraps no file. It remembers the generations that it encrypted,
-// as an extension would record the key in Scylla.db.
+// as an extension would record the key in Scylla.db. For file streaming, it
+// exports the key in an attribute of Scylla.db.
 class modular_encryption_extension : public file_io_extension {
 public:
     const parquet::data_key key = parquet::data_key::generate(16);
+    const disk_string<uint32_t> key_attribute{to_bytes("test_parquet_key")};
     std::vector<parquet_encryption_scheme> schemes;
     std::set<generation_type> encrypted;
     size_t reads = 0;
+    // Whether export_attributes() exports the key.
+    bool exports_keys = true;
+    size_t imported = 0;
 
     future<file> wrap_file(const sstable&, component_type, file, open_flags) override {
         co_return file{};
@@ -3268,6 +3274,21 @@ public:
             co_return std::nullopt;
         }
         co_return key;
+    }
+    future<> export_attributes(const sstable& sst, const scylla_metadata::extension_attributes&, scylla_metadata::extension_attributes& exported) override {
+        if (exports_keys && encrypted.contains(sst.generation())) {
+            exported.map[key_attribute] = disk_string<uint32_t>{bytes(key.view())};
+        }
+        co_return;
+    }
+    future<> import_attributes(const sstable& sst) override {
+        const auto* attrs = sst.get_shared_components().scylla_metadata->get_extension_attributes();
+        if (attrs && attrs->map.contains(key_attribute)) {
+            BOOST_REQUIRE(attrs->map.at(key_attribute).value == bytes(key.view()));
+            encrypted.insert(sst.generation());
+            ++imported;
+        }
+        co_return;
     }
 };
 
@@ -3320,6 +3341,85 @@ SEASTAR_THREAD_TEST_CASE(test_encryption_from_file_io_extension) {
         ext.encrypted.insert(sst->generation());
         auto opened = env.make_sstable(s, sstring(sst->get_storage().prefix()), sst->generation(), sst->get_version());
         BOOST_REQUIRE_THROW(opened->load(s->get_sharder()).get(), malformed_sstable_exception);
+    }, test_env_config{.file_io_extensions = {&ext}}).get();
+}
+
+// File streaming sends a Parquet Data file with modular encryption as it is.
+// Its key goes in the attributes of Scylla.db that the extension exports, and
+// the receiving extension imports them before the sink writes Scylla.db, so
+// the received sstable opens. Without the exported key, the received sstable
+// does not open.
+SEASTAR_THREAD_TEST_CASE(test_stream_parquet_data_file_with_key) {
+    modular_encryption_extension ext;
+    test_env::do_with_async([&ext] (test_env& env) {
+        auto s = late_column_table();
+        const auto muts = late_column_mutations(s);
+        auto write = [&] (parquet_encryption_scheme scheme) {
+            auto sst = env.make_sstable(s, mu_parquet);
+            auto cfg = env.manager().configure_writer("test");
+            cfg.parquet_encryption = scheme;
+            sst->write_components(make_mutation_reader_from_mutations(s, env.make_reader_permit(), muts), muts.size(), s, cfg, encoding_stats{}).get();
+            auto opened = env.make_sstable(s, sstring(sst->get_storage().prefix()), sst->generation(), sst->get_version());
+            opened->load(s->get_sharder()).get();
+            return opened;
+        };
+        // Streams `sst` to a new generation, as tablet file streaming does.
+        // Returns the received sstable, opened.
+        auto stream = [&] (const shared_sstable& sst) {
+            auto s_opts = env.get_storage_options();
+            std::get<data_dictionary::storage_options::local>(s_opts.value).dir = sstring(sst->get_storage().prefix());
+            const sstable_files_snapshot snapshot{sst, sst->readable_file_for_all_components().get()};
+            auto sources = create_stream_sources(snapshot, env.make_reader_permit()).get();
+            const auto gen = env.new_generation();
+            for (size_t i = 0; i < sources.size(); ++i) {
+                auto& source = sources[i];
+                auto desc = sst->get_descriptor(source->type());
+                desc.generation = gen;
+                auto sink = create_stream_sink(s, env.manager(), env.manager().attach_table_storage(*s, s_opts), sstable_state::normal, desc,
+                        sstable_stream_sink_cfg{.last_component = i + 1 == sources.size()});
+                try {
+                    auto out = sink->output(file_open_options{}, file_output_stream_options{}).get();
+                    auto in = source->input(file_input_stream_options{}).get();
+                    seastar::copy(in, out).get();
+                    in.close().get();
+                    out.close().get();
+                    sink->validate_integrity().get();
+                    sink->close().get();
+                } catch (...) {
+                    sink->abort().get();
+                    throw;
+                }
+            }
+            auto received = env.make_sstable(s, sstring(sst->get_storage().prefix()), gen, sst->get_version());
+            received->load(s->get_sharder()).get();
+            return received;
+        };
+        auto check_received = [&] (const shared_sstable& sst, const shared_sstable& received) {
+            BOOST_REQUIRE_EQUAL(read_data_file(received), read_data_file(sst));
+            BOOST_REQUIRE_EQUAL(bool(received->get_parquet_file_summary().cipher()), bool(sst->get_parquet_file_summary().cipher()));
+            assert_that(received->make_full_scan_reader(s, env.make_reader_permit())).produces(muts).produces_end_of_stream();
+        };
+
+        auto encrypted = write(parquet_encryption_scheme::modular);
+        BOOST_REQUIRE(encrypted->get_parquet_file_summary().cipher());
+        auto received = stream(encrypted);
+        check_received(encrypted, received);
+        BOOST_REQUIRE_EQUAL(ext.imported, 1);
+        const auto* attrs = received->get_scylla_metadata()->get_extension_attributes();
+        BOOST_REQUIRE(attrs && attrs->map.contains(ext.key_attribute));
+
+        // Without the exported key, the received Data file does not open.
+        ext.exports_keys = false;
+        BOOST_REQUIRE_EXCEPTION(stream(encrypted), parquet::encryption_key_error,
+                exception_predicate::message_contains("encrypted with modular encryption, and no key was given"));
+        ext.exports_keys = true;
+        BOOST_REQUIRE_EQUAL(ext.imported, 1);
+
+        // A Data file without modular encryption needs no key.
+        auto plain = write(parquet_encryption_scheme::file);
+        BOOST_REQUIRE(!plain->get_parquet_file_summary().cipher());
+        check_received(plain, stream(plain));
+        BOOST_REQUIRE_EQUAL(ext.imported, 1);
     }, test_env_config{.file_io_extensions = {&ext}}).get();
 }
 

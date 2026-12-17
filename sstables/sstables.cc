@@ -5456,10 +5456,6 @@ future<std::vector<std::unique_ptr<sstable_stream_source>>> create_stream_source
             if (_type == component_type::Scylla) {
                 // Filter out any node-local info (i.e. extensions)
                 // and reserialize data. Load into a temp object.
-                // TODO/FIXME. Not all extension attributes might
-                // need removing. In fact, it might be wrong (in the future)
-                // to do so. ATM we know this is safe and correct, but really
-                // extensions should remove themselves if required.
                 scylla_metadata tmp;
                 uint64_t size = co_await _file.size();
 
@@ -5473,7 +5469,19 @@ future<std::vector<std::unique_ptr<sstable_stream_source>>> create_stream_source
                 co_await parse(*_sst->get_schema(), _sst->get_version(), r, tmp);
                 co_await r.close();
 
+                // The extension attributes can refer to the keys and settings
+                // of this node. Each extension exports those that the copy
+                // needs, and the others stay here.
+                const scylla_metadata::extension_attributes none;
+                const auto* attrs = tmp.get_extension_attributes();
+                scylla_metadata::extension_attributes exported;
+                for (auto* ext : _sst->manager().file_io_extensions()) {
+                    co_await ext->export_attributes(*_sst, attrs ? *attrs : none, exported);
+                }
                 tmp.remove_extension_attributes();
+                if (!exported.map.empty()) {
+                    tmp.get_or_create_extension_attributes() = std::move(exported);
+                }
 
                 std::vector<temporary_buffer<char>> bufs;
 
@@ -5548,6 +5556,56 @@ future<std::vector<std::unique_ptr<sstable_stream_source>>> create_stream_source
     co_return result;
 }
 
+// Keeps what is written to it in memory.
+class memory_buffers_data_sink_impl : public data_sink_impl {
+    lw_shared_ptr<memory_data_sink_buffers> _bufs;
+public:
+    explicit memory_buffers_data_sink_impl(lw_shared_ptr<memory_data_sink_buffers> bufs)
+        : _bufs(std::move(bufs))
+    {}
+    virtual future<> put(std::span<temporary_buffer<char>> bufs) override {
+        for (auto& buf : bufs) {
+            _bufs->push_back(std::move(buf));
+        }
+        return make_ready_future<>();
+    }
+    virtual future<> flush() override {
+        return make_ready_future<>();
+    }
+    virtual future<> close() override {
+        return make_ready_future<>();
+    }
+    virtual size_t buffer_size() const noexcept override {
+        return 128 * 1024;
+    }
+};
+
+// Reads buffers in memory.
+class memory_buffers_random_access_reader : public random_access_reader {
+    memory_data_sink_buffers& _bufs;
+public:
+    explicit memory_buffers_random_access_reader(memory_data_sink_buffers& bufs)
+        : _bufs(bufs)
+    {
+        set(open_at(0));
+    }
+    virtual input_stream<char> open_at(uint64_t pos) override {
+        std::vector<temporary_buffer<char>> bufs;
+        for (auto& buf : _bufs.buffers()) {
+            if (pos >= buf.size()) {
+                pos -= buf.size();
+                continue;
+            }
+            bufs.push_back(buf.share(pos, buf.size() - pos));
+            pos = 0;
+        }
+        return seastar::util::as_input_stream(std::move(bufs));
+    }
+    virtual uint64_t size() const noexcept override {
+        return _bufs.size();
+    }
+};
+
 class sstable_stream_sink_impl : public sstable_stream_sink {
     shared_sstable _sst;
     component_type _type;
@@ -5556,6 +5614,9 @@ class sstable_stream_sink_impl : public sstable_stream_sink {
     bool _update_scrub_time;
     checksum _checksum;
     uint32_t _digest;
+    // The received Scylla.db, which close() writes (see receive_scylla_metadata()).
+    lw_shared_ptr<memory_data_sink_buffers> _scylla_bufs;
+    bool _scylla_written = false;
 public:
     sstable_stream_sink_impl(shared_sstable sst, component_type type, sstable_stream_sink_cfg cfg)
         : _sst(std::move(sst))
@@ -5595,6 +5656,35 @@ private:
             write(_sst->get_version(), w, metadata);
             w.close();
         });
+    }
+
+    // Writes the received Scylla.db. The file I/O extensions first convert
+    // the extension attributes in it (file_io_extension::import_attributes()),
+    // so the attributes that the sender exported reach the disk only in the
+    // form in which this node keeps them.
+    future<> receive_scylla_metadata() {
+        auto bufs = std::exchange(_scylla_bufs, {});
+        auto& metadata = _sst->get_shared_components().scylla_metadata;
+        metadata.emplace();
+        memory_buffers_random_access_reader r(*bufs);
+        co_await parse(*_sst->get_schema(), _sst->get_version(), r, *metadata);
+        co_await r.close();
+        if (metadata->digest) {
+            // The digest is in the last bytes, and covers the bytes before it.
+            uint32_t computed = crc32_utils::init_checksum();
+            size_t left = bufs->size() - sizeof(uint32_t);
+            for (const auto& buf : bufs->buffers()) {
+                const auto n = std::min(left, buf.size());
+                computed = crc32_utils::checksum(computed, buf.get(), n);
+                left -= n;
+            }
+            do_validate_component_integrity(component_type::Scylla, computed);
+        }
+        for (auto* ext : _sst->manager().file_io_extensions()) {
+            co_await ext->import_attributes(*_sst);
+        }
+        _scylla_written = true;
+        co_await save_metadata();
     }
 
     future<> update_scrub_time() const {
@@ -5655,6 +5745,13 @@ public:
         if (load_save_meta) {
             co_await load_metadata();
         }
+        if (_type == component_type::Scylla) {
+            // The extensions convert the attributes of Scylla.db before it
+            // is written (see receive_scylla_metadata()). It is small, so
+            // it is kept in memory until then.
+            _scylla_bufs = make_lw_shared<memory_data_sink_buffers>();
+            co_return output_stream<char>(data_sink(std::make_unique<memory_buffers_data_sink_impl>(_scylla_bufs)));
+        }
         // now we can open the component sink. any extensions applied should write info into metadata.
         // We use make_component_sink rather than open_file + make_file_output_stream because
         // object storage (S3) backends only support writing through upload sinks, not through
@@ -5671,11 +5768,14 @@ public:
             auto checksummed_sink = checksummed_file_data_sink<crc32_utils, false>(std::move(sink), _checksum, _digest);
             co_return output_stream<char>(std::move(checksummed_sink));
         } else {
-            // The Scylla and TOC component are not validated, no need to use a checksummed data sink.
+            // The TOC component is not validated, no need to use a checksummed data sink.
             co_return output_stream<char>(std::move(sink));
         }
     }
     future<shared_sstable> close() override {
+        if (_scylla_bufs) {
+            co_await receive_scylla_metadata();
+        }
         if (_last_component) {
             if (_update_scrub_time) {
                 co_await update_scrub_time();
@@ -5695,6 +5795,10 @@ public:
         }
         if (_type == component_type::Data && !_sst->_version) {
             // output() failed to resolve the version, so it wrote nothing.
+            co_return;
+        }
+        if (_type == component_type::Scylla && !_scylla_written) {
+            // close() writes Scylla.db, and did not get to it.
             co_return;
         }
         // TODO: if we are the last component (or really always), should we remove all component files?
@@ -5779,6 +5883,14 @@ future<std::optional<parquet::file_encryption>> file_io_extension::parquet_encry
 
 future<std::optional<parquet::data_key>> file_io_extension::parquet_key_for_read(const sstable&) {
     co_return std::nullopt;
+}
+
+future<> file_io_extension::export_attributes(const sstable&, const scylla_metadata::extension_attributes&, scylla_metadata::extension_attributes&) {
+    co_return;
+}
+
+future<> file_io_extension::import_attributes(const sstable&) {
+    co_return;
 }
 
 namespace trie {
