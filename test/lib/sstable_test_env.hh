@@ -136,6 +136,9 @@ struct test_env_config {
     db::corrupt_data_handler* corrupt_data_handler = nullptr;
     data_dictionary::storage_options storage; // will be local by default
     size_t available_memory = memory::stats().total_memory();
+    // The file I/O extensions of the sstables manager. They must outlive the
+    // test_env.
+    std::vector<sstables::file_io_extension*> file_io_extensions;
 };
 
 data_dictionary::storage_options make_test_object_storage_options(std::string_view type);

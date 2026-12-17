@@ -91,6 +91,7 @@ class writer;
 
 namespace parquet {
 class sstable_read_state;
+class data_key;
 struct file_encryption;
 struct encrypted_file_limits;
 }
@@ -489,15 +490,24 @@ public:
     };
     std::optional<parquet_compression_info> get_parquet_compression() const;
     // Parquet modular encryption of the Data file (has_parquet_data_file(),
-    // see sstables/parquet/encryption.hh). Set it before the sstable is
-    // written or opened. The writer encrypts the Data file with its key and
+    // see sstables/parquet/encryption.hh). It must be set before the sstable
+    // is written or opened. The writer encrypts the Data file with its key and
     // stores its key metadata in the file. Opening decrypts the Data file
     // with its key, and ignores the key metadata. Without it, the writer
     // does not encrypt, and an sstable whose Data file is encrypted does not
     // open.
-    // FIXME: the encryption extension should set it.
+    //
+    // The writer and opening set it from the file I/O extensions when it is
+    // not set: see obtain_parquet_encryption_for_write() and
+    // file_io_extension::parquet_key_for_read(). Tests set it directly.
     void set_parquet_encryption(parquet::file_encryption e);
     const parquet::file_encryption* get_parquet_encryption() const noexcept { return _parquet_encryption.get(); }
+    // Unless the encryption of the Parquet Data file is set, asks each file
+    // I/O extension for it (file_io_extension::parquet_encryption_for_write())
+    // and sets the first one that an extension returns. The writer of a
+    // Parquet Data file calls it before it creates any component file, with
+    // the scheme of its writer config.
+    future<> obtain_parquet_encryption_for_write(parquet_encryption_scheme scheme);
     // The Data file, for a read that tracks its buffers with `permit`, and
     // traces its reads with `trace_state`.
     file make_data_file_for_read(reader_permit permit, tracing::trace_state_ptr trace_state) const;
@@ -1608,6 +1618,25 @@ public:
     }
     // Throws if the extension does not accept a new table with schema `s`.
     virtual void validate_new_table(const schema& s) const {}
+
+    // Parquet modular encryption of the Data file of a Parquet sstable
+    // (has_parquet_data_file(), see sstables/parquet/encryption.hh). The
+    // sstable code calls these hooks, so that sstables/parquet does not
+    // depend on the extension.
+
+    // For a Parquet sstable about to be written: the encryption of its Data
+    // file, or nothing if the extension does not encrypt it with modular
+    // encryption. `scheme` is the choice of the writer config. The sstable
+    // calls it before it creates any component file. An extension that
+    // returns an encryption records in the sstable's Scylla.db what it needs
+    // to open the sstable again (see parquet_key_for_read()), and does not
+    // wrap the Data file itself.
+    virtual future<std::optional<parquet::file_encryption>> parquet_encryption_for_write(const sstable&, parquet_encryption_scheme scheme);
+    // For a Parquet sstable being opened: the key of its Data file, from what
+    // the extension recorded in its Scylla.db, or nothing if the extension
+    // recorded nothing. The sstable calls it before it reads the footer of
+    // the Data file, unless another shard already read it.
+    virtual future<std::optional<parquet::data_key>> parquet_key_for_read(const sstable&);
 };
 
 // safely removes the table directory.

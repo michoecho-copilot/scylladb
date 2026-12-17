@@ -40,6 +40,7 @@
 #include <fstream>
 #include <iterator>
 #include <map>
+#include <set>
 
 #include <seastar/testing/on_internal_error.hh>
 #include <seastar/testing/thread_test_case.hh>
@@ -3235,6 +3236,91 @@ SEASTAR_THREAD_TEST_CASE(test_many_columns_read_allocations) {
         BOOST_REQUIRE_EQUAL(seastar::memory::stats().large_allocations(), before.large_allocations());
         check_equal(actual, expected);
     }).get();
+}
+
+namespace {
+
+// A file I/O extension that encrypts the Data file of every Parquet sstable
+// with modular encryption when the writer chooses `modular`, with one key,
+// and that wraps no file. It remembers the generations that it encrypted,
+// as an extension would record the key in Scylla.db.
+class modular_encryption_extension : public file_io_extension {
+public:
+    const parquet::data_key key = parquet::data_key::generate(16);
+    std::vector<parquet_encryption_scheme> schemes;
+    std::set<generation_type> encrypted;
+    size_t reads = 0;
+
+    future<file> wrap_file(const sstable&, component_type, file, open_flags) override {
+        co_return file{};
+    }
+    future<std::optional<parquet::file_encryption>> parquet_encryption_for_write(const sstable& sst, parquet_encryption_scheme scheme) override {
+        schemes.push_back(scheme);
+        if (scheme != parquet_encryption_scheme::modular) {
+            co_return std::nullopt;
+        }
+        encrypted.insert(sst.generation());
+        co_return parquet::file_encryption{.key = key, .key_metadata = to_bytes("from the extension")};
+    }
+    future<std::optional<parquet::data_key>> parquet_key_for_read(const sstable& sst) override {
+        ++reads;
+        if (!encrypted.contains(sst.generation())) {
+            co_return std::nullopt;
+        }
+        co_return key;
+    }
+};
+
+std::string read_data_file(const shared_sstable& sst) {
+    std::ifstream in(sstables::test(sst).filename(component_type::Data).native(), std::ios::binary);
+    return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+}
+
+} // anonymous namespace
+
+// The writer and opening take the encryption of a Parquet Data file from the
+// file I/O extensions. The writer passes the scheme of its config, so an
+// extension encrypts the Data file only with `modular`. Opening a fresh
+// sstable object asks the extension for the key, and a key that the test
+// sets wins over the extension.
+SEASTAR_THREAD_TEST_CASE(test_encryption_from_file_io_extension) {
+    modular_encryption_extension ext;
+    test_env::do_with_async([&ext] (test_env& env) {
+        auto s = late_column_table();
+        const auto muts = late_column_mutations(s);
+        for (auto scheme : {parquet_encryption_scheme::modular, parquet_encryption_scheme::file}) {
+            ext.schemes.clear();
+            auto sst = env.make_sstable(s, mu_parquet);
+            auto cfg = env.manager().configure_writer("test");
+            cfg.parquet_encryption = scheme;
+            sst->write_components(make_mutation_reader_from_mutations(s, env.make_reader_permit(), muts), muts.size(), s, cfg, encoding_stats{}).get();
+            BOOST_REQUIRE(ext.schemes == std::vector{scheme});
+            const bool encrypted = scheme == parquet_encryption_scheme::modular;
+            BOOST_REQUIRE_EQUAL(bool(sst->get_parquet_encryption()), encrypted);
+            const auto data = read_data_file(sst);
+            BOOST_REQUIRE_EQUAL(data.substr(0, 4), encrypted ? "PARE" : "PAR1");
+            BOOST_REQUIRE_EQUAL(data.find("from the extension") != std::string::npos, encrypted);
+
+            const auto reads = ext.reads;
+            auto opened = env.make_sstable(s, sstring(sst->get_storage().prefix()), sst->generation(), sst->get_version());
+            opened->load(s->get_sharder()).get();
+            BOOST_REQUIRE_EQUAL(ext.reads, reads + 1);
+            BOOST_REQUIRE_EQUAL(bool(opened->get_parquet_file_summary().cipher()), encrypted);
+            assert_that(opened->make_full_scan_reader(s, env.make_reader_permit())).produces(muts).produces_end_of_stream();
+        }
+
+        // A key that is set wins over the extension's.
+        auto sst = env.make_sstable(s, mu_parquet);
+        sst->set_parquet_encryption(parquet::file_encryption{.key = parquet::data_key::generate(32)});
+        ext.schemes.clear();
+        sst->write_components(make_mutation_reader_from_mutations(s, env.make_reader_permit(), muts), muts.size(), s,
+                env.manager().configure_writer("test"), encoding_stats{}).get();
+        BOOST_REQUIRE(ext.schemes.empty());
+        // The extension's key does not open it.
+        ext.encrypted.insert(sst->generation());
+        auto opened = env.make_sstable(s, sstring(sst->get_storage().prefix()), sst->generation(), sst->get_version());
+        BOOST_REQUIRE_THROW(opened->load(s->get_sharder()).get(), malformed_sstable_exception);
+    }, test_env_config{.file_io_extensions = {&ext}}).get();
 }
 
 namespace {

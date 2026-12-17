@@ -2266,6 +2266,13 @@ future<> sstable::open_parquet_data_file() {
         std::optional<parquet::data_key> key;
         if (_parquet_encryption) {
             key = _parquet_encryption->key;
+        } else {
+            for (auto* ext : _manager.file_io_extensions()) {
+                if ((key = co_await ext->parquet_key_for_read(*this))) {
+                    set_parquet_encryption(parquet::file_encryption{.key = *key});
+                    break;
+                }
+            }
         }
         // With ignore_component_digest_mismatch, a footer checksum mismatch
         // is a warning, as a digest mismatch of another component is.
@@ -2311,6 +2318,18 @@ parquet::sstable_read_state& sstable::get_parquet_read_state() const {
 
 void sstable::set_parquet_encryption(parquet::file_encryption e) {
     _parquet_encryption = seastar::make_shared<const parquet::file_encryption>(std::move(e));
+}
+
+future<> sstable::obtain_parquet_encryption_for_write(parquet_encryption_scheme scheme) {
+    if (_parquet_encryption) {
+        co_return;
+    }
+    for (auto* ext : _manager.file_io_extensions()) {
+        if (auto e = co_await ext->parquet_encryption_for_write(*this, scheme)) {
+            set_parquet_encryption(std::move(*e));
+            co_return;
+        }
+    }
 }
 
 shareable_components::shareable_components() = default;
@@ -5752,6 +5771,14 @@ future<data_sink> file_io_extension::wrap_sink(const sstable& sst, component_typ
 
 future<data_source> file_io_extension::wrap_source(const sstable& sst, component_type c, data_source) {
     SCYLLA_ASSERT(0 && "You are not supposed to get here, file_io_extension::wrap_source() is not implemented");
+}
+
+future<std::optional<parquet::file_encryption>> file_io_extension::parquet_encryption_for_write(const sstable&, parquet_encryption_scheme) {
+    co_return std::nullopt;
+}
+
+future<std::optional<parquet::data_key>> file_io_extension::parquet_key_for_read(const sstable&) {
+    co_return std::nullopt;
 }
 
 namespace trie {
