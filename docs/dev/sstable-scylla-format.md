@@ -278,8 +278,8 @@ partition_size records and are zero for all other record types.
         rows = be64          // the number of Parquet rows in the Data file
         raw_size = be64      // the total raw size of the rows, in bytes
         file_size = be64     // the size of the Data file
-        footer_size = be64   // the size of the serialized Parquet FileMetaData
-        footer_crc32 = be32  // the CRC-32 of the serialized Parquet FileMetaData
+        footer_size = be64   // the size of the Parquet footer
+        footer_crc32 = be32  // the CRC-32 of the Parquet footer
 
 The trie index of a Parquet sstable stores row ordinals in place of Data file
 positions. `rows` is the position of the end of the file: the index reader
@@ -292,10 +292,13 @@ encoding or the compression. `raw_size` is the logical size of the data, close
 to the uncompressed size of the Data file of an `mx` sstable, so the reader
 gets it without parsing the footer.
 
-`file_size` is the size of the Data file as the writer wrote it. For an
-encrypted sstable, it is the size of the plaintext.
+`file_size` is the size of the Data file as the writer wrote it. With
+file-level encryption, it is the size of the plaintext. Parquet modular
+encryption encrypts inside the file, so then it is the size on disk.
 
-`footer_size` and `footer_crc32` describe the serialized FileMetaData, which
-ends 8 bytes before the end of the file. They do not cover the 4-byte footer
-length and the 4 magic bytes that follow it. The CRC-32 is the one of
-`Digest.crc32`. The reader verifies it while it parses the footer.
+`footer_size` and `footer_crc32` describe the footer as the writer wrote it,
+which ends 8 bytes before the end of the file: the serialized FileMetaData,
+or with Parquet modular encryption, FileCryptoMetaData and the encrypted
+FileMetaData. They do not cover the 4-byte footer length and the 4 magic
+bytes that follow it. The CRC-32 is the one of `Digest.crc32`. The reader
+verifies it while it parses the footer.

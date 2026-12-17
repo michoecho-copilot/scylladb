@@ -426,10 +426,15 @@ Read-ahead keeps compaction, repair, and streaming bound by throughput, as the s
   It wraps each component file below the sstable code, so the Parquet reader and writer see plaintext and need no extra code.
 - For an encrypted table, the Data file on disk is not a Parquet file.
   Its plaintext is one, and the conformance assumption applies to the plaintext.
-- The codec does not implement Parquet's own encryption.
-  Parquet modular encryption would let a standard tool with the keys read the Data file in place.
-  It binds each column chunk to the position of its leaf in the file's schema.
-  The flat schema in activation order, and the writer's whole-unit mode, keep it possible: the position of a leaf is final when its first chunk is written.
+- The codec implements Parquet modular encryption (PME), so that a standard tool with the keys can read the Data file in place.
+  It uses `AES_GCM_CTR_V1`, an encrypted footer, and one data key for the footer and every column (`sstables/parquet/encryption.hh`, `docs/dev/sstable-parquet-format.md` section 3.11).
+  PME binds each column chunk to the position of its leaf in the file's schema.
+  The flat schema in activation order, and the writer's whole-unit mode, make the position of a leaf final when its first chunk is written.
+  Arrow reads our encrypted files with the data key as the footer key.
+- Nothing enables PME yet.
+  `sstable::set_parquet_encryption()` gives the codec the data key and the key metadata, for the writer and for opening the sstable.
+  The encryption extension will set it, choose between PME and file-level encryption with a cluster config option, keep the wrapped key in `Scylla.db`, and carry the key across streaming.
+  The limits of PME on row groups, leaves, and pages per chunk are also still to be enforced by the writer without failing writes.
 - No tool writes a decrypted Data file, for now.
   If one is wanted later, the `decompress` operation of `scylla sstable` is the place: it would have to accept a Parquet sstable and copy its plaintext Data file.
 
@@ -789,7 +794,7 @@ Each layer is tested at its own interface, against an oracle that shares no code
 - **Parquet modular encryption for the Data file, in the first version.**
   A standard tool with the keys could open the file directly.
   It needs an encryption layer in the codec and a mapping from our key providers, and the other components would stay on file-level encryption.
-  The format keeps it possible (see "Encryption at rest").
+  The codec now implements it, and enabling it is a follow-up (see "Encryption at rest").
 - **Refusing Parquet on encrypted tables.**
   It excludes every user of encryption.
 - **Parquet for compact storage tables.**

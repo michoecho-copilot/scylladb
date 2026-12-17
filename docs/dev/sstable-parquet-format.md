@@ -58,6 +58,11 @@ Encryption at rest wraps the Data file as a whole, as for the other formats.
 The Parquet format applies to the plaintext. All sizes and offsets in this
 document are plaintext positions.
 
+The Parquet codec can also encrypt the Data file itself, with Parquet modular
+encryption (section 3.11). The file is then a Parquet file on disk, which a
+standard Parquet tool with the key can read. Nothing enables it yet: the
+encryption extension will choose the scheme and provide the key.
+
 A Parquet sstable cannot store a table with compact storage. The writer and
 the reader both reject such a table.
 
@@ -560,6 +565,10 @@ file after applying the cap.
     footer length (4 bytes, little-endian)
     PAR1
 
+A file with modular encryption (section 3.11) has the same structure, with
+`PARE` in place of `PAR1`, and FileCryptoMetaData and the encrypted
+FileMetaData as its footer.
+
 A *column chunk* (chunk) holds the pages of one leaf in one row group. A chunk
 is *in place* if it lies in its row group's region. A leaf's chunks are in
 place from the first row group in which it has content (section 2.13) to the
@@ -652,7 +661,8 @@ Every data page is a Data Page V2:
 - `is_compressed` is false when compression did not make the values smaller,
   or when the page has no values. The values are then stored as they are.
 - The header carries a CRC: the CRC-32 (`crc32_utils`) of all page bytes after
-  the header, that is the levels and the stored values.
+  the header, that is the levels and the stored values. With modular
+  encryption, those bytes are the encrypted body (section 3.11).
 - `num_values` counts all entries, nulls included. `num_rows` counts the rows
   of the page.
 - A page holds whole values, so a large value makes a large page. The writer
@@ -771,7 +781,9 @@ Each in-place chunk has one OffsetIndex. It has one page location per data
 page, not for the dictionary page:
 
 - `offset`: the file position of the page header.
-- `compressed_page_size`: the page size on disk, header included.
+- `compressed_page_size`: the page size on disk, header included. With
+  modular encryption, the header and the body are counted as encrypted
+  modules (section 3.11).
 - `first_row_index`: the first row of the page, relative to the row group.
 
 The reader finds a page by row ordinal through the OffsetIndex. It derives a
@@ -792,7 +804,8 @@ of `Scylla.db`. The reader does not read it. There are no column orders.
   in-place chunk), `total_compressed_size`, and `ordinal` (only when the
   index is at most 32767).
 - Each `ColumnChunk` has `file_offset` set to 0, and `offset_index_offset`
-  and `offset_index_length` for an in-place chunk.
+  and `offset_index_length` for an in-place chunk. With modular encryption,
+  it also has `crypto_metadata` set to `ENCRYPTION_WITH_FOOTER_KEY`.
 - Each `ColumnMetaData` has `type`, `encodings`, `path_in_schema`, `codec`,
   `num_values`, the total sizes (page headers and dictionary page included),
   `data_page_offset`, `dictionary_page_offset` if there is a dictionary page,
@@ -804,10 +817,90 @@ each chunk, so this needs many small row groups of a wide table, for example
 a file of about 130 GiB with row groups of 128 KiB and 40 leaves.
 
 The writer serializes the footer in pieces. It computes the CRC-32
-(`crc32_utils`) of the serialized `FileMetaData` and stores it with the
-footer's size in `Scylla.db` (section 5). The CRC covers neither the 4-byte
-footer length nor the trailing magic bytes. The reader verifies it while it
-parses the footer, when the sstable is opened.
+(`crc32_utils`) of the footer as it is on disk, the serialized `FileMetaData`
+or with modular encryption, `FileCryptoMetaData` and the encrypted
+`FileMetaData`, and stores it with the footer's size in `Scylla.db` (section
+5). The CRC covers neither the 4-byte footer length nor the trailing magic
+bytes. The reader verifies it while it parses the footer, when the sstable is
+opened.
+
+### 3.11 Modular encryption
+
+The Parquet codec can encrypt the Data file with Parquet modular encryption
+(PME, parquet-format `Encryption.md`), with a data encryption key (DEK) of 16,
+24, or 32 bytes (`sstables/parquet/encryption.hh`, `writer_config::encryption`).
+It uses this part of PME:
+
+- The algorithm is `AES_GCM_CTR_V1`. The body of each data page and
+  dictionary page is an AES-CTR module. Each page header, dictionary page
+  header, and OffsetIndex, and the footer, is an AES-GCM module.
+- The footer is encrypted. The magic bytes are `PARE`. The footer is
+  `FileCryptoMetaData`, then the `FileMetaData` as a GCM module. The footer
+  length covers both.
+- `FileCryptoMetaData` holds `AesGcmCtrV1` with `aad_file_unique`, 8 random
+  bytes per file, and no AAD prefix. Its `key_metadata` holds opaque bytes
+  that the caller gives, if any. A reader with access to the key management
+  tells the DEK from them.
+- The DEK is the footer key and encrypts every column. There are no column
+  keys. Each `ColumnChunk` has `ENCRYPTION_WITH_FOOTER_KEY`, and its
+  `ColumnMetaData` is in the encrypted footer.
+
+A GCM module is its length (4 bytes, little-endian, the size of the rest), a
+random nonce (12 bytes), the ciphertext, and a tag (16 bytes). Its AAD is
+`aad_file_unique`, then the module type, then for every module but the
+footer, the row group ordinal and the column ordinal (2 bytes each,
+little-endian), then for a data page header, the page ordinal (2 bytes,
+little-endian). The column ordinal is the position of the leaf in the file
+order (section 3.1). The page ordinal is the index of the data page in its
+chunk, without the dictionary page. The chunks of a late chunk use the
+ordinal of their own row group, even though they lie after the last row
+group.
+
+A CTR module is its length (4 bytes, little-endian), a random nonce (12
+bytes), and the ciphertext. The initial counter block is the nonce followed by
+the 32-bit big-endian counter 1. A CTR module has no AAD and no tag.
+
+Sizes and offsets:
+
+- `compressed_page_size` in a page header is the size of the CTR module of the
+  body. `uncompressed_page_size` and the level lengths of a Data Page V2
+  describe the plaintext, as without encryption.
+- The page CRC covers the CTR module, as in Arrow and parquet-java. The
+  header, which holds the CRC, is authenticated, so the CRC detects accidental
+  damage to the body. CTR does not detect deliberate changes to the body.
+- Every offset and size in the OffsetIndexes and the footer counts the
+  modules as they are on disk: a page header takes 32 bytes more than its
+  plaintext, a page body 16 bytes more, and an OffsetIndex 32 bytes more.
+- `total_uncompressed_size` of a chunk counts the encrypted page headers and
+  the plaintext of the bodies before compression. `total_compressed_size`
+  counts the modules as they are on disk.
+
+The writer keeps whole units (section 2.13), so the column ordinal of a leaf
+is final when its first chunk is written. It encrypts the body of a page when
+it cuts the page, and the header only when it writes the chunk at the end of
+the row group. A GCM module adds a fixed 32 bytes, so the offsets of the pages
+are known when they are cut. The writer serializes the footer twice: once to
+measure it, because the GCM module starts with its length, and once to
+encrypt it.
+
+PME stores ordinals in 16 bits. The writer fails with
+`encryption_limit_exceeded` if a file would have more than 32768 row groups,
+leaf columns, or data pages in a chunk. The reader rejects such a file.
+
+The reader decrypts the footer while it parses it, and checks the tag at its
+end. It decrypts each OffsetIndex and page header with the ordinals that their
+position gives them, and checks each page CRC on the encrypted body before it
+decrypts the body. A wrong key fails the authentication of the footer. A file
+with an encrypted footer opened without a key, or a file without encryption
+opened with a key, raises `encryption_key_error`. The metadata cache holds
+OffsetIndexes and dictionaries as plaintext. Checksum validation decrypts the
+page headers, the OffsetIndexes, and the footer, and checks the page CRCs
+without decrypting the bodies.
+
+Arrow 23 reads these files with the DEK as an explicit footer key
+(`test_random_files_encrypted` in `parquet_writer_test.cc`). It reads late
+chunks outside their row group's region, because their offsets and sizes are
+exact. It ignores `RowGroup.ordinal`, which the writer sets anyway.
 
 ## 4. The index
 
@@ -868,9 +961,9 @@ serialization.
 |---|---|---|
 | `rows` | be64 | The number of rows in the Data file. It is the end-of-file position of the index. |
 | `raw_size` | be64 | The total raw size of the rows (section 6). |
-| `file_size` | be64 | The size of the Data file. For an encrypted sstable, the size of the plaintext. |
-| `footer_size` | be64 | The size of the serialized `FileMetaData`. |
-| `footer_crc32` | be32 | The CRC-32 (`crc32_utils`) of the serialized `FileMetaData`. |
+| `file_size` | be64 | The size of the Data file as the codec wrote it. With file-level encryption, the size of the plaintext. With modular encryption, the size on disk. |
+| `footer_size` | be64 | The size of the footer as the codec wrote it: the serialized `FileMetaData`, or with modular encryption, `FileCryptoMetaData` and the encrypted `FileMetaData`. |
+| `footer_crc32` | be32 | The CRC-32 (`crc32_utils`) of the same bytes. |
 
 When the sstable is opened, the reader checks that the entry exists, that the
 Data file has `file_size` bytes, that the footer's CRC-32 is `footer_crc32`,
