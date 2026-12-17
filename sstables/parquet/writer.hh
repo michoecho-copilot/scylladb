@@ -125,15 +125,36 @@
 //   above writer_config::max_data_page_size (at most 2016 MiB) of levels
 //   and values fails the write with data_page_too_large.
 //
-// Row groups of an encrypted file grow with the file, so that a large file
-// fits in the 32768 row groups that modular encryption allows. Row group i
-// (counting from 0) is in growth step k = floor(i / 2048). Its target is at
-// least min(64 MiB, 128 KiB * 2^k), whatever the configured size and the
-// memory handle say, and at most max(that, min(64 MiB, row_group_size *
-// 2^k)). A configured size above 64 MiB is kept as it is. The sizes are
-// buffered sizes (buffered_size()), as without encryption. See
-// encrypted_row_group_target(). A file without encryption keeps the
-// configured size.
+// Size limits of an encrypted file. Modular encryption stores ordinals in
+// 16 bits, and readers accept ordinals up to 32767. AES-GCM and AES-CTR with
+// random nonces allow 2^32 encryptions under one key. The writer keeps an
+// encrypted file within these limits (encrypted_file_limits):
+//
+// - Row groups grow with the file, so that a large file fits in 32768 row
+//   groups. Row group i (counting from 0) is in growth step
+//   k = floor(i / 2048). Its target is at least min(64 MiB, 128 KiB * 2^k),
+//   whatever the configured size and the memory handle say, and at most
+//   max(that, min(64 MiB, row_group_size * 2^k)). A configured size above
+//   64 MiB is kept as it is. The sizes are buffered sizes
+//   (buffered_size()), as without encryption. See
+//   encrypted_row_group_target().
+// - A row group ends at the page set cut at which it has 32767 page sets.
+//   A column has at most one page per page set, null pages included, so a
+//   chunk has at most 32767 data pages.
+// - The writer counts the encryptions under the data key: two per data page
+//   and per dictionary page, one per OffsetIndex, and one for the footer.
+//   It counts ahead the ones that finish() will do for the late chunks of
+//   the leaves in the file.
+// - near_limits() tells when three quarters of the row groups or of the
+//   encryptions are used, so that a caller that can continue in a new file
+//   ends this one at a convenient boundary.
+// - A schema with more than 32767 leaf columns fails the construction of
+//   the writer. A file that would need more than 32768 row groups or 2^32 - 1
+//   encryptions fails the write. Both raise encryption_limit_exceeded. The
+//   failure is deterministic, so writing the same data again fails again.
+//
+// A file without encryption has none of these limits, and keeps the
+// configured row group size.
 
 #include <cstdint>
 #include <limits>
@@ -178,10 +199,9 @@ public:
 };
 
 /// Thrown when an encrypted file would exceed a limit of modular
-/// encryption, which stores ordinals in 16 bits: more than 32768 row
-/// groups, leaf columns in the file, or data pages in a column chunk. The
-/// file cannot be written.
-// FIXME: keep within the limits instead, see encryption.md.
+/// encryption (see "Size limits of an encrypted file" at the top of this
+/// file). The message names the limit. The file cannot be written, and
+/// writing the same data again fails again.
 class encryption_limit_exceeded : public std::runtime_error {
 public:
     using std::runtime_error::runtime_error;
@@ -190,8 +210,17 @@ public:
 /// The limits of a file with modular encryption, and the growth of its row
 /// groups that keeps a large file within them (see the top of this file).
 /// The defaults are the real values. Tests set lower ones, so that a small
-/// file reaches them.
+/// file reaches them. The writer takes the smaller of each limit and its
+/// default.
 struct encrypted_file_limits {
+    /// The most leaf columns in the schema.
+    uint32_t leaves = max_module_ordinal;
+    /// The most row groups.
+    uint32_t row_groups = max_module_ordinal + 1;
+    /// A row group ends once it has this many page sets.
+    uint32_t page_sets = max_module_ordinal;
+    /// The most encryptions under the data key.
+    uint64_t encryptions = std::numeric_limits<uint32_t>::max();
     /// Row group growth: the floor of the target in the first growth step,
     /// the largest grown target, and the row groups per growth step.
     uint64_t row_group_floor = 128 << 10;
@@ -309,6 +338,9 @@ struct writer_stats {
     uint64_t dictionary_fallbacks = 0;
     uint64_t row_groups = 0;
     uint64_t late_chunks = 0;
+    /// Encryptions under the data key, in an encrypted file. The header of
+    /// a data page counts from the moment the page is cut.
+    uint64_t encryptions = 0;
 };
 
 /// What finish() reports about the file.
@@ -412,6 +444,17 @@ class writer {
     writer_stats _stats;
     // Set in an encrypted file.
     std::optional<file_cipher> _cipher;
+    // In an encrypted file, the encryptions that finish() will do for the
+    // footer and for the late chunks known so far. Counting them ahead makes
+    // a file that would exceed the limit fail as early as possible, and lets
+    // near_limits() see the late chunks.
+    uint64_t _reserved_encryptions = 0;
+    // The data pages of an all-null chunk in every row group so far, summed.
+    uint64_t _late_pages_per_leaf = 0;
+    // The data pages of the late chunks of the columns with state.
+    uint64_t _late_pages_of_columns = 0;
+    // The leaves in the file that have state.
+    uint32_t _leaves_in_file_with_state = 0;
 
     friend class column_writer;
     template <typename Store, typename Dictionary> friend class value_column;
@@ -429,6 +472,13 @@ class writer {
     // encryption_limit_exceeded if an ordinal is too large.
     module_id module(module_type t, uint32_t row_group, column_id c, uint32_t page = 0) const;
     footer_info write_encrypted_footer(const file_metadata& md, const row_group_source& source);
+    // Counts `n` encryptions under the data key. Throws
+    // encryption_limit_exceeded if the file would need more than the limit.
+    void count_encryptions(uint64_t n);
+    void check_encryptions() const;
+    // Counts ahead the encryptions of the late chunks of the leaves in the
+    // file, at the end of a row group.
+    void reserve_late_chunk_encryptions();
     void enter_file(uint32_t unit) noexcept;
     bool before_in_file(column_id a, column_id b) const noexcept;
     void cut_page_set();
@@ -524,6 +574,20 @@ public:
     uint64_t memory_usage() const noexcept { return buffered_size() + _footer_memory + _dictionary_memory; }
 
     const writer_stats& stats() const noexcept { return _stats; }
+
+    /// In an encrypted file, the encryptions under the data key so far
+    /// (stats().encryptions), plus the ones that finish() will do for the
+    /// footer and for the late chunks of the leaves in the file, as of the
+    /// end of the last row group. 0 without encryption.
+    uint64_t encryptions_needed() const noexcept { return _stats.encryptions + _reserved_encryptions; }
+
+    /// Whether an encrypted file used three quarters of its row groups, or
+    /// three quarters of its encryptions (counting encryptions_needed()). A
+    /// caller that can continue in a new file should end this one at the
+    /// next convenient boundary, so that the limits leave room for the data
+    /// that it must still write in this one. Always false without
+    /// encryption.
+    bool near_limits() const noexcept;
 };
 
 } // namespace sstables::parquet

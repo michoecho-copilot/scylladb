@@ -613,6 +613,9 @@ OffsetIndex block (`page_decoder.hh`). It rejects a file that breaks them.
   rows. A page set has at most 2^29 rows, so a row group has fewer than 2^32
   rows. The reader rejects a row group with more, because it keeps row numbers
   in 32 bits.
+- With modular encryption, a row group also ends at the page set boundary at
+  which it has 32767 page sets, so that a chunk has at most 32767 data pages
+  (section 3.11).
 - The row group target is the smaller of `parquet_row_group_size_in_kb`
   (default 1 MiB) and the writer's share of the per-shard writer memory
   budget. The budget is `parquet_writer_memory_fraction` (default 0.05) of the
@@ -893,9 +896,29 @@ are known when they are cut. The writer serializes the footer twice: once to
 measure it, because the GCM module starts with its length, and once to
 encrypt it.
 
-PME stores ordinals in 16 bits. The writer fails with
-`encryption_limit_exceeded` if a file would have more than 32768 row groups,
-leaf columns, or data pages in a chunk. The reader rejects such a file.
+Size limits. PME stores ordinals in 16 bits, and readers accept ordinals up
+to 32767. So a file has at most 32768 row groups, leaf columns, and data
+pages per chunk. AES-GCM and AES-CTR with random nonces also allow at most
+2^32 encryptions under one key. The reader rejects a file beyond the
+ordinals. The writer keeps a file within the limits
+(`encrypted_file_limits` in `writer.hh`):
+
+- Row groups grow with the file (section 3.3).
+- A row group ends at the page set boundary at which it has 32767 page
+  sets. A leaf has at most one page per page set, the null pages of a gap
+  included, so a chunk has at most 32767 data pages.
+- The writer counts the encryptions under the DEK: two per data page and
+  per dictionary page, one per OffsetIndex, and one for the footer. At the
+  end of each row group, it also counts the encryptions of the late chunks
+  that it will write for the leaves already in the file.
+- When three quarters of the row groups (24576) or of the encryptions are
+  used, the writer reports that the file is near its limits
+  (`writer::near_limits()`), so that a caller that can continue in a new
+  file ends this one at a convenient boundary.
+- A schema with more than 32767 leaves fails when the writer is created. A
+  file that would need more than 32768 row groups, or more than 2^32 - 1
+  encryptions, fails the write. The error is `encryption_limit_exceeded`,
+  and it names the limit. It is deterministic, so a retry fails again.
 
 The reader decrypts the footer while it parses it, and checks the tag at its
 end. It decrypts each OffsetIndex and page header with the ordinals that their

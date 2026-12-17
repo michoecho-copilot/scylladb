@@ -35,6 +35,7 @@
 #include <seastar/core/memory.hh>
 #include <seastar/testing/thread_test_case.hh>
 #include <seastar/util/defer.hh>
+#include <fmt/ranges.h>
 
 // Arrow's headers use std::is_trivial, which C++26 deprecates.
 #pragma GCC diagnostic push
@@ -60,6 +61,7 @@
 #include "sstables/parquet/schema.hh"
 #include "sstables/parquet/thrift.hh"
 #include "sstables/parquet/writer.hh"
+#include "test/lib/test_utils.hh"
 #include "utils/managed_bytes.hh"
 #include "utils/memory_data_sink.hh"
 
@@ -1210,33 +1212,251 @@ SEASTAR_THREAD_TEST_CASE(test_encrypted_row_groups_grow) {
             [&] (size_t i) { return std::min<uint64_t>(32 * KiB, (2 * KiB) << (i / 4)); });
 }
 
-// The writer fails cleanly where modular encryption runs out of ordinals.
+// The writer keeps an encrypted file within the ordinals of modular
+// encryption. A row group ends once it has 32767 page sets, so a chunk has
+// at most 32767 pages. A file that would need more than 32768 row groups
+// fails. A file without encryption has neither limit.
 SEASTAR_THREAD_TEST_CASE(test_encryption_limits) {
     pq::schema s;
     const auto c = s.add_column(pq::schema::root, "c", repetition_type::optional, physical_type::int32);
+    struct result {
+        // The number of rows before the end of each row group.
+        std::vector<uint64_t> row_group_ends;
+        uint64_t max_pages_per_chunk = 0;
+    };
     auto write = [&] (pq::writer_config cfg, size_t rows) {
         memory_data_sink_buffers bufs;
         sstables::file_writer fw(data_sink(std::make_unique<memory_data_sink>(bufs)));
         auto close = defer([&] () noexcept { fw.close(); });
+        result r;
         pq::writer w(fw, s, cfg);
+        uint64_t pages = 0;
+        auto end_of_row_group = [&] {
+            r.row_group_ends.push_back(w.rows());
+            r.max_pages_per_chunk = std::max(r.max_pages_per_chunk, w.stats().data_pages - pages);
+            pages = w.stats().data_pages;
+        };
         for (size_t row = 0; row < rows; ++row) {
             w.append(c, int32_t(row));
+            const auto row_groups = w.stats().row_groups;
             w.end_row();
+            if (w.stats().row_groups != row_groups) {
+                end_of_row_group();
+            }
         }
+        const auto row_groups = w.stats().row_groups;
+        w.finish();
+        if (w.stats().row_groups != row_groups) {
+            end_of_row_group();
+        }
+        return r;
+    };
+    auto cfg = small_config();
+    cfg.max_page_set_rows = 1;
+    cfg.min_page_size = 0;
+    cfg.row_group_size = 1 << 30;
+    const auto plain = cfg;
+    cfg.encryption = pq::file_encryption{.key = pq::data_key::generate(16)};
+
+    // One row per page set and per page. The first row group ends at
+    // 32767 page sets.
+    auto r = write(cfg, 32769);
+    BOOST_REQUIRE_EQUAL(r.row_group_ends, (std::vector<uint64_t>{32767, 32769}));
+    BOOST_REQUIRE_EQUAL(r.max_pages_per_chunk, 32767);
+    BOOST_REQUIRE_EQUAL(write(plain, 32769).row_group_ends, std::vector<uint64_t>{32769});
+    // A lower limit, for tests.
+    auto low = cfg;
+    low.encrypted_limits.page_sets = 10;
+    BOOST_REQUIRE_EQUAL(write(low, 25).row_group_ends, (std::vector<uint64_t>{10, 20, 25}));
+
+    // One row per row group: 32768 row groups fit, and 32769 do not.
+    cfg.max_row_group_rows = 1;
+    BOOST_REQUIRE_EQUAL(write(cfg, 32768).row_group_ends.size(), 32768);
+    BOOST_REQUIRE_EXCEPTION(write(cfg, 32769), pq::encryption_limit_exceeded, [] (const auto& e) {
+        return std::string_view(e.what()).find("more than 32768 row groups") != std::string_view::npos;
+    });
+    auto plain_rows = plain;
+    plain_rows.max_row_group_rows = 1;
+    BOOST_REQUIRE_EQUAL(write(plain_rows, 32769).row_group_ends.size(), 32769);
+}
+
+// The schema of an encrypted file has at most 32767 leaf columns. The
+// writer checks it when it is created.
+SEASTAR_THREAD_TEST_CASE(test_encryption_leaf_limit) {
+    auto schema_of = [] (size_t leaves) {
+        pq::schema s;
+        for (size_t i = 0; i < leaves; ++i) {
+            s.add_column(pq::schema::root, fmt::format("c{}", i), repetition_type::optional, physical_type::int32);
+        }
+        return s;
+    };
+    auto open = [] (pq::schema s, const pq::writer_config& cfg) {
+        memory_data_sink_buffers bufs;
+        sstables::file_writer fw(data_sink(std::make_unique<memory_data_sink>(bufs)));
+        auto close = defer([&] () noexcept { fw.close(); });
+        pq::writer w(fw, std::move(s), cfg);
         w.finish();
     };
     auto cfg = small_config();
+    open(schema_of(32768), cfg);
     cfg.encryption = pq::file_encryption{.key = pq::data_key::generate(16)};
-    cfg.max_page_set_rows = 1;
+    open(schema_of(32767), cfg);
+    BOOST_REQUIRE_EXCEPTION(open(schema_of(32768), cfg), pq::encryption_limit_exceeded, [] (const auto& e) {
+        return std::string_view(e.what()).find("more than 32767 leaf columns, and the schema has 32768") != std::string_view::npos;
+    });
+    cfg.encrypted_limits.leaves = 3;
+    open(schema_of(3), cfg);
+    BOOST_REQUIRE_THROW(open(schema_of(4), cfg), pq::encryption_limit_exceeded);
+}
+
+// The writer counts the encryptions under the data key, and counts ahead
+// those of the late chunks that finish() will write. A file that would
+// need too many fails at the end of the row group at which the count
+// passes the limit, before finish() writes any late chunk. near_limits()
+// tells when three quarters of the encryptions or of the row groups are
+// used.
+SEASTAR_THREAD_TEST_CASE(test_encryption_count) {
+    pq::schema s;
+    const auto opt = repetition_type::optional;
+    const auto k = s.add_column(pq::schema::root, "k", opt, physical_type::int32, {.always_present = true});
+    const auto g = s.add_group(pq::schema::root, "g", repetition_type::required);
+    const auto g1 = s.add_column(g, "g1", opt, physical_type::int32);
+    s.add_column(g, "g2", opt, physical_type::int32);
+    s.add_column(g, "g3", opt, physical_type::int32);
+    const auto late = s.add_column(pq::schema::root, "late", opt, physical_type::int32);
+    s.add_column(pq::schema::root, "never", opt, physical_type::int32);
+    // Five row groups of 10 rows. g enters the file in row group 2, with
+    // two leaves that never get content, and `late` in row group 3. Their
+    // late chunks have 3 pages each.
+    model m(s);
+    auto value = [&] (column_id col, int32_t v) {
+        m.add(col, entry{.rep = 0, .def = m.schema.get_column(col).max_def, .value = bytes_of_value(v)});
+    };
+    for (size_t row = 0; row < 50; ++row) {
+        m.add_row();
+        value(k, row);
+        if (row >= 20) {
+            value(g1, row);
+        }
+        if (row >= 35) {
+            value(late, row);
+        }
+    }
+    auto cfg = small_config();
+    cfg.max_page_values = 4;
+    cfg.max_page_set_rows = 2;
+    cfg.max_row_group_rows = 10;
     cfg.min_page_size = 0;
-    // One row per page: 32768 pages fit in a chunk, and 32769 do not.
-    cfg.row_group_size = 1 << 30;
-    write(cfg, 32768);
-    BOOST_REQUIRE_THROW(write(cfg, 32769), pq::encryption_limit_exceeded);
-    // One row per row group: 32768 row groups fit, and 32769 do not.
-    cfg.max_row_group_rows = 1;
-    write(cfg, 32768);
-    BOOST_REQUIRE_THROW(write(cfg, 32769), pq::encryption_limit_exceeded);
+
+    // What a write did: encryptions_needed() and near_limits() after each
+    // row group, and the row at which the write failed, if it failed, with
+    // m.rows for finish().
+    struct result {
+        std::vector<uint64_t> needed;
+        std::vector<bool> near;
+        std::optional<size_t> failed_at;
+        std::string error;
+        pq::writer_stats stats;
+        std::string data;
+    };
+    auto write = [&] (const pq::writer_config& cfg) {
+        memory_data_sink_buffers bufs;
+        sstables::file_writer fw(data_sink(std::make_unique<memory_data_sink>(bufs)));
+        result r;
+        {
+            pq::writer w(fw, s, cfg);
+            size_t row = 0;
+            try {
+                for (; row < m.rows; ++row) {
+                    for (column_id c = 0; c < m.columns.size(); ++c) {
+                        for (const auto& e : m.columns[c][row]) {
+                            append_entry(w, c, e);
+                        }
+                    }
+                    const auto row_groups = w.stats().row_groups;
+                    w.end_row();
+                    if (w.stats().row_groups != row_groups) {
+                        r.needed.push_back(w.encryptions_needed());
+                        r.near.push_back(w.near_limits());
+                    }
+                }
+                w.finish();
+            } catch (const pq::encryption_limit_exceeded& e) {
+                r.failed_at = row;
+                r.error = e.what();
+            }
+            r.stats = w.stats();
+        }
+        fw.close();
+        for (const auto& b : bufs.buffers()) {
+            r.data.append(b.get(), b.size());
+        }
+        return r;
+    };
+
+    // Without encryption, nothing is counted.
+    const auto plain = write(cfg);
+    BOOST_REQUIRE(!plain.failed_at);
+    BOOST_REQUIRE_EQUAL(plain.stats.encryptions, 0);
+    BOOST_REQUIRE_EQUAL(plain.needed, std::vector<uint64_t>(5, 0));
+    BOOST_REQUIRE_EQUAL(plain.near, std::vector<bool>(5, false));
+
+    cfg.encryption = pq::file_encryption{.key = pq::data_key::generate(16)};
+    const auto full = write(cfg);
+    BOOST_REQUIRE(!full.failed_at);
+    BOOST_REQUIRE_EQUAL(full.needed.size(), 5);
+    BOOST_REQUIRE(std::ranges::is_sorted(full.needed));
+    // The count is exact: two encryptions per page, one per OffsetIndex,
+    // and one for the footer. The last row ended the last row group, so
+    // the count ahead was exact too.
+    written_file f{.data = full.data, .encryption = cfg.encryption};
+    f.result.footer.size = le32(full.data, full.data.size() - 8);
+    f.result.footer.crc32 = crc32_of(std::string_view(full.data).substr(full.data.size() - 8 - f.result.footer.size, f.result.footer.size));
+    const auto md = parse_footer(f);
+    uint64_t offset_indexes = 0;
+    for (const auto& rg : md.row_groups) {
+        for (const auto& chunk : rg.columns) {
+            offset_indexes += bool(chunk.offset_index_length);
+        }
+    }
+    BOOST_REQUIRE_EQUAL(md.row_groups[0].columns.size(), 5);
+    BOOST_REQUIRE_GT(full.stats.late_chunks, 10);
+    BOOST_REQUIRE_EQUAL(full.stats.encryptions, 2 * (full.stats.data_pages + full.stats.dictionary_pages) + offset_indexes + 1);
+    BOOST_REQUIRE_EQUAL(full.needed.back(), full.stats.encryptions);
+
+    // One encryption less fails at the end of the last row group, before
+    // finish().
+    const uint64_t total = full.stats.encryptions;
+    auto low = cfg;
+    low.encrypted_limits.encryptions = total - 1;
+    auto r = write(low);
+    BOOST_REQUIRE(r.failed_at == m.rows - 1);
+    BOOST_REQUIRE_EQUAL(r.stats.late_chunks, 0);
+    BOOST_REQUIRE_MESSAGE(r.error.find(fmt::format("more than {} encryptions", total - 1)) != std::string::npos, r.error);
+    // A limit that the late chunks of g exceed fails at the end of row group 2.
+    low.encrypted_limits.encryptions = full.needed[2] - 1;
+    r = write(low);
+    BOOST_REQUIRE(r.failed_at == 29);
+    BOOST_REQUIRE_EQUAL(r.stats.late_chunks, 0);
+
+    // near_limits() turns on at three quarters of the encryptions.
+    low.encrypted_limits.encryptions = total;
+    r = write(low);
+    BOOST_REQUIRE(!r.failed_at);
+    for (size_t i = 0; i < r.needed.size(); ++i) {
+        BOOST_REQUIRE_EQUAL(r.near[i], r.needed[i] >= total - total / 4);
+    }
+    BOOST_REQUIRE(!r.near.front());
+    BOOST_REQUIRE(r.near.back());
+
+    // And at three quarters of the row groups. A fifth row group exceeds a
+    // limit of 4, and fails at its end.
+    low = cfg;
+    low.encrypted_limits.row_groups = 4;
+    r = write(low);
+    BOOST_REQUIRE_EQUAL(r.near, (std::vector<bool>{false, false, true, true}));
+    BOOST_REQUIRE(r.failed_at == m.rows - 1);
+    BOOST_REQUIRE_MESSAGE(r.error.find("more than 4 row groups") != std::string::npos, r.error);
 }
 
 // Each unit (top-level field) enters the file in the row group in which

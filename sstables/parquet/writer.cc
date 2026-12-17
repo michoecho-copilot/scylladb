@@ -482,6 +482,10 @@ public:
                     " A page holds whole rows, so a row cannot have that much data in one column", fmt::join(_w._schema.path(_id), "."), size,
                     _w._cfg.max_data_page_size));
         }
+        if (_w._cipher) {
+            // The body now, and the header in write_chunk().
+            _w.count_encryptions(2);
+        }
         const uint64_t offset = _pages_size;
         auto [pieces, written] = write_data_page(p, *_w._compressor, _id, _w.cipher());
         const uint32_t header_size = pieces[0].size();
@@ -565,6 +569,7 @@ public:
         bytes_ostream out;
         parquet::write_offset_index(idx, out);
         if (const auto* cipher = _w.cipher()) {
+            _w.count_encryptions(1);
             bytes_ostream encrypted;
             cipher->encrypt_gcm(module(module_type::offset_index), out, encrypted);
             out = std::move(encrypted);
@@ -724,6 +729,10 @@ protected:
                 bytes_ostream body;
                 _dict->write_page(body);
                 const auto* cipher = _w.cipher();
+                if (cipher) {
+                    // The header and the body.
+                    _w.count_encryptions(2);
+                }
                 r = write_dictionary_page(body, _dict->size(), *_w._compressor, _id, out, cipher,
                         cipher ? module(module_type::dictionary_page_header) : module_id{module_type::dictionary_page_header});
             }
@@ -812,9 +821,22 @@ writer::writer(sstables::file_writer& out, schema s, writer_config cfg, std::uni
     _cfg.min_page_size = std::min(_cfg.min_page_size, writer_config::max_page_size);
     _cfg.dictionary_page_limit = std::min(_cfg.dictionary_page_limit, writer_config::max_dictionary_page_limit);
     if (_cfg.encryption) {
+        auto& l = _cfg.encrypted_limits;
+        const encrypted_file_limits defaults;
+        l.leaves = std::min(l.leaves, defaults.leaves);
+        l.row_groups = std::min(l.row_groups, defaults.row_groups);
+        l.page_sets = std::min(l.page_sets, defaults.page_sets);
+        l.encryptions = std::min(l.encryptions, defaults.encryptions);
+        if (_schema.columns() > l.leaves) {
+            throw encryption_limit_exceeded(seastar::format("Parquet writer: an encrypted file cannot have more than {} leaf columns,"
+                    " and the schema has {}", l.leaves, _schema.columns()));
+        }
         // Modular encryption binds each chunk to its column ordinal.
         _cfg.whole_units = true;
         _cipher.emplace(_cfg.encryption->key);
+        // The footer.
+        _reserved_encryptions = 1;
+        check_encryptions();
     }
     const auto order = _schema.columns_in_schema_order();
     for (uint32_t i = 0; i < order.size(); ++i) {
@@ -885,6 +907,8 @@ column_writer& writer::state(column_id c) {
         }
         if (!_finished) {
             _new.push_back(c);
+            // Its late chunks are those of the row groups so far.
+            _late_pages_of_columns += _late_pages_per_leaf;
         }
     }
     return *p;
@@ -1068,7 +1092,9 @@ bool writer::end_row() {
     const uint64_t target = _cipher
             ? encrypted_row_group_target(_row_groups.size(), _cfg.row_group_size, memory_target, _cfg.encrypted_limits)
             : std::min(memory_target, _cfg.row_group_size);
-    if (buffered_size() >= target || _rg_rows >= _cfg.max_row_group_rows) {
+    // The page guard of an encrypted file: a chunk has at most one page per page set.
+    const bool page_guard = _cipher && _page_set_starts.size() >= _cfg.encrypted_limits.page_sets;
+    if (buffered_size() >= target || _rg_rows >= _cfg.max_row_group_rows || page_guard) {
         end_row_group();
     }
     return true;
@@ -1099,6 +1125,10 @@ void writer::end_row_group() {
     if (_rg_rows == 0) {
         return;
     }
+    if (_cipher && _row_groups.size() >= _cfg.encrypted_limits.row_groups) {
+        throw encryption_limit_exceeded(seastar::format("Parquet writer: an encrypted file cannot have more than {} row groups",
+                _cfg.encrypted_limits.row_groups));
+    }
     // The units that first got content in this row group enter the file,
     // in declaration order. No chunk has reached the file yet, so this is
     // where the positions of their leaves are decided.
@@ -1123,6 +1153,7 @@ void writer::end_row_group() {
     merged.reserve(_active.size() + _new.size());
     std::ranges::merge(_active, _new, std::back_inserter(merged), by_position);
     _active = std::move(merged);
+    _leaves_in_file_with_state += _new.size();
     _new.clear();
 
     for (column_id c : _active) {
@@ -1148,6 +1179,9 @@ void writer::end_row_group() {
     }
     _row_groups.push_back(rec);
     ++_stats.row_groups;
+    if (_cipher) {
+        reserve_late_chunk_encryptions();
+    }
     if (_pending_raw != 0) {
         on_internal_error(writer_logger, seastar::format("Parquet writer: {} bytes of pending values after the end of a row group", _pending_raw));
     }
@@ -1161,6 +1195,38 @@ void writer::end_row_group() {
     _rg_encoded = 0;
     _flushed_data = _out.offset() - magic.size();
     report_memory_usage();
+}
+
+void writer::reserve_late_chunk_encryptions() {
+    // A late chunk has one page per max_page_values rows, and each page has
+    // two encryptions. A leaf in the file without state has late chunks for
+    // every row group so far.
+    _late_pages_per_leaf += (_rg_rows + _cfg.max_page_values - 1) / _cfg.max_page_values;
+    const uint64_t leaves_without_state = _leaves_in_file - _leaves_in_file_with_state;
+    const uint64_t late_pages = _late_pages_of_columns + leaves_without_state * _late_pages_per_leaf;
+    // And the footer.
+    _reserved_encryptions = 2 * late_pages + 1;
+    check_encryptions();
+}
+
+void writer::count_encryptions(uint64_t n) {
+    _stats.encryptions += n;
+    check_encryptions();
+}
+
+void writer::check_encryptions() const {
+    if (encryptions_needed() > _cfg.encrypted_limits.encryptions) {
+        throw encryption_limit_exceeded(seastar::format("Parquet writer: an encrypted file cannot need more than {} encryptions under its data key,"
+                " and this one needs at least {}", _cfg.encrypted_limits.encryptions, encryptions_needed()));
+    }
+}
+
+bool writer::near_limits() const noexcept {
+    if (!_cipher) {
+        return false;
+    }
+    const auto& l = _cfg.encrypted_limits;
+    return _row_groups.size() >= l.row_groups - l.row_groups / 4 || encryptions_needed() >= l.encryptions - l.encryptions / 4;
 }
 
 void writer::report_memory_usage() noexcept {
@@ -1193,6 +1259,9 @@ void writer::write_late_chunk(column_writer& cw, uint32_t rg, uint64_t rows) {
         rle_bp_encoder def(level_bit_width(col.max_def));
         def.append_run(0, n);
         p.def = def.finish();
+        if (c) {
+            count_encryptions(2);
+        }
         auto [pieces, written] = write_data_page(p, *_compressor, cw.id(), c);
         r.uncompressed_size += written.uncompressed_size;
         if (c) {
@@ -1236,6 +1305,8 @@ footer_info writer::write_encrypted_footer(const file_metadata& md, const row_gr
     bytes_ostream out;
     write_file_crypto_metadata(crypto, out);
     emit(out);
+    _reserved_encryptions = 0;
+    count_encryptions(1);
     uint64_t plaintext_size = 0;
     serialize_file_metadata_in_pieces(md, _row_groups.size(), source, [&] (bytes_ostream& piece) {
         plaintext_size += piece.size();
@@ -1269,6 +1340,11 @@ writer_result writer::finish(std::vector<key_value> key_value_metadata) {
     end_row_group();
     _finished = true;
     write_magic();
+    if (_cipher) {
+        // The late chunks are counted as they are written, and the footer
+        // stays reserved.
+        _reserved_encryptions = 1;
+    }
 
     // The units in the file, in the order in which they entered it.
     utils::chunked_vector<uint32_t> units_in_file(_units_in_file);
