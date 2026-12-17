@@ -28,6 +28,7 @@ from test.pylib.object_storage import keyspace_options
 from test.pylib.rest_client import read_barrier, HTTPError
 from test.pylib.util import unique_name, wait_all, wait_for_view
 from test.pylib.tablets import get_tablet_replica, get_all_tablet_replicas, get_tablet_count
+from test.pylib.sstable_files import glob_live_sstable_files
 from cassandra import ReadFailure
 from cassandra.cluster import ConsistencyLevel
 from cassandra.query import SimpleStatement
@@ -467,6 +468,64 @@ async def test_simple_backup_and_restore(manager: ScyllaClusterManager, object_s
         post_objects = set(o.key for o in object_storage.get_resource().Bucket(object_storage.bucket_name).objects.filter(Prefix=prefix))
         assert objects == post_objects
 
+
+async def test_restore_parquet_modular_encryption(manager: ScyllaClusterManager, object_storage, tmpdir):
+    """A restore to local disk with the `node` scope downloads each backed up
+    sstable as it is (filesystem_storage::clone_from()). A Parquet Data file
+    with modular encryption keeps its bytes, and Scylla.db keeps the data key
+    of the file wrapped under the key of the table, so the restored sstables
+    open, read, and validate."""
+    cfg = {'object_storage_endpoints': object_storage.create_endpoint_conf(),
+           'task_ttl_in_seconds': 300,
+           'user_info_encryption': {'enabled': True, 'key_provider': 'LocalFileSystemKeyProviderFactory',
+                                    'secret_key_file': str(tmpdir / 'user_key')}}
+    server = await manager.server_add(config=cfg, cmdline=['--smp=1'], append_env={'SCYLLA_TEST_SSTABLE_DATA_FORMAT_DEFAULT': 'parquet'})
+    cql = manager.get_cql()
+    workdir = await manager.server_get_workdir(server.server_id)
+    scylla_path = await manager.server_get_exe(server.server_id)
+    tool_args = ['--scylla-yaml-file', os.path.join(workdir, 'conf', 'scylla.yaml')]
+
+    cf = 't'
+    rows = {f'{pk}': f'value {pk}' for pk in range(100)}
+    async with new_test_keyspace(manager, "WITH replication = {'class': 'NetworkTopologyStrategy', 'replication_factor': '1'}") as ks:
+        await cql.run_async(f"CREATE TABLE {ks}.{cf} (name text PRIMARY KEY, value text)")
+        stmt = cql.prepare(f"INSERT INTO {ks}.{cf} (name, value) VALUES (?, ?)")
+        await asyncio.gather(*(cql.run_async(stmt, [name, value]) for name, value in rows.items()))
+        snap_name, toc_names = await take_snapshot_on_one_server(ks, server, manager, logger)
+
+        def data_files() -> dict[str, bytes]:
+            files = {}
+            for f in glob_live_sstable_files(f'{workdir}/data/{ks}/{cf}-*/*-Data.parquet'):
+                with open(f, 'rb') as data:
+                    files[f] = data.read()
+            return files
+
+        backed_up = set(data_files().values())
+        assert backed_up
+        assert all(data[:4] == b'PARE' and data[-4:] == b'PARE' for data in backed_up)
+
+        prefix = f'{cf}/{snap_name}'
+        tid = await manager.api.backup(server.ip_addr, ks, cf, snap_name, object_storage.address, object_storage.bucket_name, prefix)
+        status = await manager.api.wait_task(server.ip_addr, tid)
+        assert status is not None and status['state'] == 'done'
+
+        await cql.run_async(f"TRUNCATE TABLE {ks}.{cf}")
+        assert not data_files()
+
+        tid = await manager.api.restore(server.ip_addr, ks, cf, object_storage.address, object_storage.bucket_name, prefix, toc_names, scope='node')
+        status = await manager.api.wait_task(server.ip_addr, tid)
+        assert status is not None and status['state'] == 'done'
+
+        assert {r.name: r.value for r in await cql.run_async(f"SELECT * FROM {ks}.{cf}")} == rows
+        restored = data_files()
+        # Downloaded as they are, not written again with new data keys.
+        assert set(restored.values()) == backed_up
+        for data_file in restored:
+            out = json.loads(subprocess.check_output([scylla_path, 'sstable', 'validate-checksums', *tool_args, data_file]))
+            assert out['sstables'][data_file] == {'has_checksums': True, 'has_digest': True, 'valid': True}
+            out = json.loads(subprocess.check_output([scylla_path, 'sstable', 'dump-scylla-metadata', *tool_args, data_file]))
+            # Version 1, wrapped.
+            assert out['sstables'][data_file]['extension_attributes']['scylla_parquet_dek'].startswith('0x0100')
 
 async def do_abort_restore(manager: ScyllaClusterManager, object_storage):
     # Define configuration for the servers.
