@@ -59,6 +59,7 @@
 #include "sstables/sstables_manager.hh"
 #include "sstables/exceptions.hh"
 #include "sstables/parquet/encryption.hh"
+#include "sstables/parquet/file_summary.hh"
 #include "service/storage_service.hh"
 #include "service/migration_manager.hh"
 #include "db/commitlog/commitlog_extensions.hh"
@@ -282,6 +283,24 @@ sstring encryption_context::maybe_decrypt_config_value(const sstring& s) const {
 class encryption_schema_extension;
 namespace sm = seastar::metrics;
 
+// Per-shard counters of the handling of Parquet Data files.
+struct parquet_encryption_stats {
+    // Keys of Parquet Data files received by file streaming or restore that
+    // were stored unwrapped, because the receiver has no encryption
+    // configured for the table.
+    uint64_t unwrapped_data_keys_stored = 0;
+};
+
+static thread_local parquet_encryption_stats parquet_stats;
+
+static void register_parquet_encryption_metrics(sm::metric_groups& metrics) {
+    metrics.add_group("encryption", {
+        sm::make_counter("parquet_unwrapped_data_keys", parquet_stats.unwrapped_data_keys_stored,
+                sm::description("Number of sstables received by file streaming or restore whose Parquet Data file has modular encryption,"
+                        " and whose data key is stored unwrapped in Scylla.db, because encryption is not configured for the table on this node")),
+    });
+}
+
 class encryption_context_impl : public encryption_context {
     // poor mans per-thread instance variable. We need a lookup map
     // per shard, so preallocate it, much like a "sharded" thing would,
@@ -482,6 +501,7 @@ public:
     future<> start() override {
         co_await smp::invoke_on_all([this] {
             register_key_cache_metrics(_metrics[this_shard_id()]);
+            register_parquet_encryption_metrics(_metrics[this_shard_id()]);
         });
         if (_qp && _ss && _db && _mm) {
             co_await replicated_key_provider_factory::on_started(get_database().local(), get_migration_manager().local());
@@ -1053,6 +1073,80 @@ public:
             co_return parquet_keys::unwrap(kek, a->key);
         } catch (const std::runtime_error& e) {
             throw sstables::malformed_sstable_exception(e.what(), scylla_file);
+        }
+    }
+
+    // File streaming sends a Parquet Data file with modular encryption as
+    // it is, so the receiver needs its data key. The KEK of this node means
+    // nothing to the receiver, so the key goes unwrapped, as file streaming
+    // sends the other components decrypted. It comes from the footer, which
+    // opening the sstable decrypted, so no key lookup is needed. The other
+    // attributes of the extension describe the keys of this node, so they
+    // stay here.
+    future<> export_attributes(const sstables::sstable& sst, const sstables::scylla_metadata::extension_attributes& attrs,
+            sstables::scylla_metadata::extension_attributes& exported) override {
+        auto i = attrs.map.find(parquet_dek_attribute_ds);
+        if (i == attrs.map.end()) {
+            co_return;
+        }
+        const auto scylla_file = sst.get_filename(sstables::component_type::Scylla);
+        std::optional<parquet_keys::dek_attribute> a;
+        try {
+            a = parquet_keys::dek_attribute::parse(i->second.value);
+        } catch (const std::invalid_argument& e) {
+            throw sstables::malformed_sstable_exception(e.what(), scylla_file);
+        }
+        if (!a->unwrapped) {
+            const auto* cipher = sst.get_parquet_file_summary().cipher();
+            if (!cipher) {
+                throw sstables::malformed_sstable_exception("a Parquet data key for a Data file without modular encryption", scylla_file);
+            }
+            a = parquet_keys::dek_attribute{.unwrapped = true, .key = bytes(cipher->key().view())};
+        }
+        exported.map[parquet_dek_attribute_ds] = sstables::disk_string<uint32_t>{a->serialize()};
+    }
+
+    // An unwrapped data key arrives from export_attributes() of the sender,
+    // or in a restored sstable whose source had no encryption configured.
+    // A wrapped one arrives in a restored sstable, with the encryption
+    // options and the key ID that unwrap it, and stays as it is.
+    future<> import_attributes(const sstables::sstable& sst) override {
+        const auto* ext_attr = get_extension_attributes(sst);
+        if (!ext_attr) {
+            co_return;
+        }
+        auto i = ext_attr->map.find(parquet_dek_attribute_ds);
+        if (i == ext_attr->map.end()) {
+            co_return;
+        }
+        const auto scylla_file = sst.get_filename(sstables::component_type::Scylla);
+        std::optional<parquet_keys::dek_attribute> a;
+        try {
+            a = parquet_keys::dek_attribute::parse(i->second.value);
+        } catch (const std::invalid_argument& e) {
+            throw sstables::malformed_sstable_exception(e.what(), scylla_file);
+        }
+        if (!a->unwrapped) {
+            co_return;
+        }
+        // The receiver protects the key as it is configured to protect new
+        // sstables of the table, whatever its parquet_encryption, because a
+        // copy keeps the scheme of its source.
+        if (auto wk = co_await key_for_write(sst, sstables::component_type::Data)) {
+            const sstables::parquet::data_key dek(a->key);
+            const parquet_keys::kek kek(wk->key->key());
+            a = parquet_keys::dek_attribute{.kek_id = kek.id, .key = parquet_keys::wrap(kek, dek)};
+            auto& ext = sst.get_shared_components().scylla_metadata->get_or_create_extension_attributes();
+            ext.map[parquet_dek_attribute_ds] = sstables::disk_string<uint32_t>{a->serialize()};
+            logg.debug("Store the key of the Parquet Data file of received sstable {} using {} (id: {})", sst.get_filename(), *wk->esx, wk->id);
+        } else {
+            // Without encryption configured, the receiver has no key to wrap
+            // it with. A file-level encrypted file would arrive in plain text
+            // in this case, so the key is kept as it is.
+            ++parquet_stats.unwrapped_data_keys_stored;
+            logg.warn("Sstable {} of {}.{} was received with a Parquet Data file with modular encryption, but encryption is not configured"
+                    " for the table on this node. The data key of the file is stored unwrapped in Scylla.db.",
+                    sst.get_filename(), sst.get_schema()->ks_name(), sst.get_schema()->cf_name());
         }
     }
 
