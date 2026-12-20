@@ -76,6 +76,14 @@ public:
     const sstring& path() const {
         return _path;
     }
+    parquet_kms_info parquet_kms(const opt_bytes&) const override {
+        return parquet_kms_info{
+            .kms_instance_id = "scylla:local",
+            .kms_instance_url = "file://" + _path,
+            .master_key_id = _path,
+            .wrapped_kek = "",
+        };
+    }
     void print(std::ostream& os) const override {
         os << "key=" << _path;
     }

@@ -54,14 +54,18 @@ checksums and compression. The component map of `mu_parquet` is the map of
 `mu` with `Data.parquet` in place of `Data.db`, and without
 `CompressionInfo.db` and `CRC.db` (`sstables/sstable_version.cc`).
 
-Encryption at rest wraps the Data file as a whole, as for the other formats.
-The Parquet format applies to the plaintext. All sizes and offsets in this
-document are plaintext positions.
+Encryption at rest encrypts the Data file of an encrypted table in one of two
+ways, which the `parquet_encryption` cluster config option of the table
+chooses for each new sstable:
 
-The Parquet codec can also encrypt the Data file itself, with Parquet modular
-encryption (section 3.11). The file is then a Parquet file on disk, which a
-standard Parquet tool with the key can read. Nothing enables it yet: the
-encryption extension will choose the scheme and provide the key.
+- `modular` (the default): the Parquet codec encrypts the Data file itself,
+  with Parquet modular encryption (section 3.11). The file is then a Parquet
+  file on disk, which a standard Parquet tool with the key can read.
+- `file`: encryption at rest wraps the Data file as a whole, as for the
+  other formats. The Parquet format applies to the plaintext, and all sizes
+  and offsets in this document are plaintext positions.
+
+All other components keep file-level encryption in both cases.
 
 A Parquet sstable cannot store a table with compact storage. The writer and
 the reader both reject such a table.
@@ -851,9 +855,9 @@ It uses this part of PME:
   `FileCryptoMetaData`, then the `FileMetaData` as a GCM module. The footer
   length covers both.
 - `FileCryptoMetaData` holds `AesGcmCtrV1` with `aad_file_unique`, 8 random
-  bytes per file, and no AAD prefix. Its `key_metadata` holds opaque bytes
-  that the caller gives, if any. A reader with access to the key management
-  tells the DEK from them.
+  bytes per file, and no AAD prefix. Its `key_metadata` holds the key
+  material that encryption at rest gives (below). A reader with access to the
+  key management tells the DEK from it.
 - The DEK is the footer key and encrypts every column. There are no column
   keys. Each `ColumnChunk` has `ENCRYPTION_WITH_FOOTER_KEY`, and its
   `ColumnMetaData` is in the encrypted footer.
@@ -935,6 +939,56 @@ opened with a key, raises `encryption_key_error`. The metadata cache holds
 OffsetIndexes and dictionaries as plaintext. Checksum validation decrypts the
 page headers, the OffsetIndexes, and the footer, and checks the page CRCs
 without decrypting the bodies.
+
+Keys (`ent/encryption/parquet_encryption.hh`). Encryption at rest gives the
+codec the DEK through `file_io_extension::parquet_encryption_for_write()`
+when the sstable is written, and through
+`file_io_extension::parquet_key_for_read()` when it is opened. The key that
+encryption at rest resolves for the sstable through its key provider (the
+Scylla key, of any cipher) protects the DEK:
+
+- The DEK is random. Its length follows the `secret_key_strength` of the
+  table's encryption options, rounded up to 128, 192, or 256 bits, with a
+  minimum of 128 bits.
+- The key-encryption key (KEK) is HKDF-SHA256 of the Scylla key, with no salt
+  and the info `scylla parquet kek v1`, 32 bytes.
+- The KEK ID is HKDF-SHA256 of the Scylla key, with no salt and the info
+  `scylla parquet kek id v1`, 16 bytes.
+- The wrapped DEK is the 12-byte nonce, the AES-256-GCM ciphertext of the DEK
+  under the KEK, and the 16-byte tag, with the KEK ID as AAD. This is the
+  double-wrapping mode of the Parquet key tools.
+
+The wrapped DEK is stored twice:
+
+- In `Scylla.db`, in the extension attribute `scylla_parquet_dek`
+  (`sstable-scylla-format.md`), under the key of the node that holds the
+  sstable. Scylla reads only this copy. When the attribute is present,
+  encryption at rest does not wrap the Data file.
+- In `key_metadata`, as the JSON key material of the Parquet key tools
+  (`PKMT1`), written once by the node that writes the file. Outside readers
+  use this copy. Its fields are `keyMaterialType` (`PKMT1`),
+  `internalStorage` (true), `isFooterKey` (true), `kmsInstanceID`
+  (`scylla:<provider>`), `kmsInstanceURL` (never empty), `masterKeyID`,
+  `wrappedDEK` (base64), `doubleWrapping` (true), `keyEncryptionKeyID` (the
+  base64 KEK ID), `wrappedKEK`, and Scylla's own `scyllaCipherAlgorithm`,
+  `scyllaSecretKeyStrength`, and `scyllaWriterHostID`.
+
+The provider fills `kmsInstanceURL`, `masterKeyID`, and `wrappedKEK`
+(`key_provider::parquet_kms()`):
+
+| Provider | `kmsInstanceID` | `kmsInstanceURL` | `masterKeyID` | `wrappedKEK` |
+|---|---|---|---|---|
+| AWS KMS | `scylla:aws` | The endpoint, or the KMS endpoint of the region | The key ARN or ID from the Scylla key ID | The KMS blob from the Scylla key ID |
+| GCP KMS | `scylla:gcp` | The endpoint | `projects/<project>/locations/<location>/keyRings/<ring>/cryptoKeys/<key>` | The KMS blob from the Scylla key ID |
+| Azure Key Vault | `scylla:azure` | The vault endpoint | `<vault>/<key>/<version>` | The wrapped key from the Scylla key ID |
+| KMIP | `scylla:kmip` | `kmip://<host>[,<host>...]` | The KMIP key ID | Empty |
+| Local file | `scylla:local` | `file://<key file>` | The key file | Empty |
+| Replicated | `scylla:replicated` | `scylla://system_replicated_keys/encrypted_keys` | The system key | The UUID of the key in the keys table, or the nil UUID for the local fallback key file |
+
+A reader obtains the Scylla key from the provider, derives the KEK with HKDF,
+and unwraps the DEK. The copy in the file stays bound to the key of the
+writer. The rewrite of a single component, such as `Statistics.db`, keeps the
+`Scylla.db` attribute and the Data file.
 
 Arrow 23 reads these files with the DEK as an explicit footer key
 (`test_random_files_encrypted` in `parquet_writer_test.cc`). It reads late

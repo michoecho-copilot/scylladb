@@ -115,11 +115,33 @@ key_info get_key_info(const options&);
 
 class encryption_context;
 
+/**
+ * How the key metadata of a Parquet Data file with modular encryption names
+ * a key of a provider (see parquet_encryption.hh). A reader outside Scylla
+ * obtains the key from the provider with these names. Never logged.
+ */
+struct parquet_kms_info {
+    /// "scylla:<provider>", so that one client can serve several providers.
+    sstring kms_instance_id;
+    /// The provider's endpoint, or another name of where the key lives.
+    /// Never empty, because Arrow rejects key material without it.
+    sstring kms_instance_url;
+    /// The master key in the provider.
+    sstring master_key_id;
+    /// The provider's wrapped form of the key. May be empty.
+    sstring wrapped_kek;
+};
+
 class key_provider {
 public:
     virtual ~key_provider()
     {}
     virtual future<std::tuple<key_ptr, opt_bytes>> key(const key_info&, opt_bytes = {}) = 0;
+    /**
+     * The names of the key with ID `id` (as key() returned it) for the key
+     * metadata of a Parquet Data file. Does no I/O.
+     */
+    virtual parquet_kms_info parquet_kms(const opt_bytes& id) const = 0;
     virtual future<> validate() const {
         return make_ready_future<>();
     }

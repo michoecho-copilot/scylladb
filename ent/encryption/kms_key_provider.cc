@@ -12,6 +12,7 @@
 
 #include "kms_key_provider.hh"
 #include "kms_host.hh"
+#include "parquet_encryption.hh"
 
 namespace encryption {
 
@@ -32,10 +33,35 @@ public:
             return make_ready_future<std::tuple<key_ptr, opt_bytes>>(k_id);
         });
     }
+    parquet_kms_info parquet_kms(const opt_bytes& id) const override {
+        // The key ID is "<AWS key ID or ARN>:<base64 KMS blob>" (see kms_host.cc).
+        auto [master_key, blob] = id ? parquet_keys::split_kms_key_id(*id) : std::pair<sstring, sstring>{};
+        return parquet_kms_info{
+            .kms_instance_id = "scylla:aws",
+            .kms_instance_url = url(),
+            .master_key_id = std::move(master_key),
+            .wrapped_kek = std::move(blob),
+        };
+    }
     void print(std::ostream& os) const override {
         os << _name;
     }
 private:
+    sstring url() const {
+        const auto& o = _kms_host->options();
+        if (!o.endpoint.empty()) {
+            return o.endpoint;
+        }
+        if (!o.host.empty()) {
+            return seastar::format("{}://{}{}", o.https ? "https" : "http", o.host, o.port ? seastar::format(":{}", o.port) : sstring());
+        }
+        if (!o.aws_region.empty()) {
+            return seastar::format("https://kms.{}.amazonaws.com", o.aws_region);
+        }
+        // The region comes from the EC2 instance metadata.
+        return "aws:kms";
+    }
+
     ::shared_ptr<kms_host> _kms_host;
     std::string _name;
     kms_host::option_override _oov;

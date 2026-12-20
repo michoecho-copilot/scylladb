@@ -68,6 +68,11 @@ public:
     /** for system key(s) */
     future<shared_ptr<symmetric_key>> get_key_by_name(const sstring&);
 
+    /** The ID of a key as the KMIP server names it. */
+    sstring kmip_id(const id_type&) const;
+    /** The servers, as "kmip://<host>[,<host>...]". */
+    sstring url() const;
+
 private:
     class impl;
     std::unique_ptr<impl> _impl;

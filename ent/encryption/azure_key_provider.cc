@@ -9,6 +9,7 @@
 
 #include "azure_key_provider.hh"
 #include "azure_host.hh"
+#include "parquet_encryption.hh"
 
 namespace encryption {
 
@@ -28,6 +29,24 @@ public:
         return _azure_host->get_or_create_key(info, &_oov).then([](std::tuple<key_ptr, opt_bytes> k_id) {
             return make_ready_future<std::tuple<key_ptr, opt_bytes>>(k_id);
         });
+    }
+    parquet_kms_info parquet_kms(const opt_bytes& id) const override {
+        // The key ID is "<vault>/<key name>/<version>:<base64 wrapped key>",
+        // where the vault is a name or an endpoint (see azure_host.cc).
+        auto [key, blob] = id ? parquet_keys::split_kms_key_id(*id) : std::pair<sstring, sstring>{};
+        sstring url;
+        if (auto version = key.find_last_of('/'); version != sstring::npos && version > 0) {
+            if (auto name = key.find_last_of('/', version - 1); name != sstring::npos) {
+                auto vault = key.substr(0, name);
+                url = vault.starts_with("http://") || vault.starts_with("https://") ? vault : seastar::format("https://{}.vault.azure.net", vault);
+            }
+        }
+        return parquet_kms_info{
+            .kms_instance_id = "scylla:azure",
+            .kms_instance_url = url.empty() ? sstring("azure:keyvault") : url,
+            .master_key_id = std::move(key),
+            .wrapped_kek = std::move(blob),
+        };
     }
     void print(std::ostream& os) const override {
         os << _name;
