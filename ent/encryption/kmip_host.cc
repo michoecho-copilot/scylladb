@@ -23,6 +23,7 @@
 
 #include <fmt/core.h>
 #include <fmt/ostream.h>
+#include <fmt/ranges.h>
 
 // workaround cryptsoft sdk issue:
 #define strcasestr  kmip_strcasestr
@@ -180,6 +181,9 @@ public:
 
     id_type kmip_id_to_id(const sstring&) const;
     sstring id_to_kmip_string(const id_type&) const;
+    sstring url() const {
+        return fmt::format("kmip://{}", fmt::join(_options.hosts, ","));
+    }
 private:
     future<key_and_id_type> create_key(const kmip_key_info&);
     future<shared_ptr<symmetric_key>> find_key(const id_type&);
@@ -1183,6 +1187,14 @@ future<shared_ptr<symmetric_key>> kmip_host::get_key_by_name(const sstring& name
     return _impl->get_key_by_id(_impl->kmip_id_to_id(name));    
 }
 
+sstring kmip_host::kmip_id(const id_type& id) const {
+    return _impl->id_to_kmip_string(id);
+}
+
+sstring kmip_host::url() const {
+    return _impl->url();
+}
+
 std::ostream& operator<<(std::ostream& os, const kmip_host::key_options& opts) {
     return os << opts.template_name << ":" << opts.key_namespace;
 }
@@ -1225,6 +1237,14 @@ future<shared_ptr<symmetric_key>> kmip_host::get_key_by_id(const id_type& id, st
 }
 
 future<shared_ptr<symmetric_key>> kmip_host::get_key_by_name(const sstring& name) {
+    throw std::runtime_error("KMIP support not enabled");
+}
+
+sstring kmip_host::kmip_id(const id_type& id) const {
+    throw std::runtime_error("KMIP support not enabled");
+}
+
+sstring kmip_host::url() const {
     throw std::runtime_error("KMIP support not enabled");
 }
 

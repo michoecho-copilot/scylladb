@@ -120,6 +120,25 @@ public:
         return !qp.local_is_initialized();
     }
 
+    // The wrapped KEK is the UUID of the key in the keys table. The nil UUID
+    // names a key of the local fallback key file.
+    parquet_kms_info parquet_kms(const opt_bytes& id) const override {
+        // The layout of an ID that key() returns: see the header above.
+        std::optional<bytes> uuid;
+        if (id && id->size() == header_size && (*id)[0] == version) {
+            bytes b(id->begin() + 1, id->begin() + 1 + 16);
+            if (calculate_md5(b) == bytes(id->begin() + 1 + 16, id->end())) {
+                uuid = std::move(b);
+            }
+        }
+        return parquet_kms_info{
+            .kms_instance_id = "scylla:replicated",
+            .kms_instance_url = seastar::format("scylla://{}/{}", replicated_key_provider_factory::KSNAME, TABLENAME),
+            .master_key_id = _system_key->name(),
+            .wrapped_kek = uuid ? sstring(fmt::to_string(utils::UUID_gen::get_UUID(*uuid))) : sstring(),
+        };
+    }
+
     void print(std::ostream& os) const override {
         os << "system_key=" << _system_key->name() << ", local=" << *_local_provider;
     }

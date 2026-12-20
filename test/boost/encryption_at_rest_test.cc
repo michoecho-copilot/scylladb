@@ -36,6 +36,7 @@
 #include "ent/encryption/symmetric_key.hh"
 #include "ent/encryption/local_file_provider.hh"
 #include "ent/encryption/encryption_exceptions.hh"
+#include "ent/encryption/parquet_encryption.hh"
 #include "test/lib/tmpdir.hh"
 #include "test/lib/test_utils.hh"
 #include "test/lib/random_utils.hh"
@@ -55,6 +56,7 @@
 #include "init.hh"
 #include "sstables/sstables.hh"
 #include "sstables/sstables_manager.hh"
+#include "sstables/parquet/encryption.hh"
 #include "compaction/compaction_manager.hh"
 #include "tasks/types.hh"
 #include "cql3/untyped_result_set.hh"
@@ -541,101 +543,6 @@ static std::string read_whole_file(const fs::path& path) {
     return std::string(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
 }
 
-// A table that chooses Parquet sstables.
-// File-level encryption wraps the Parquet Data file as it wraps any other
-// component, so the Data file on disk is not a Parquet file, while writes,
-// reads, checksum validation, compaction, and a restart work.
-SEASTAR_TEST_CASE(test_parquet_sstables) {
-    tmpdir tmp;
-    const auto keyfile = tmp.path() / "secret_key";
-    const auto options = fmt::format("'key_provider': 'LocalFileSystemKeyProviderFactory', 'secret_key_file': '{}', "
-            "'cipher_algorithm':'AES/CBC/PKCS5Padding', 'secret_key_strength': 128", keyfile.string());
-    auto make_config = [&] {
-        auto ext = std::make_shared<db::extensions>();
-        auto cfg = seastar::make_shared<db::config>(ext);
-        cfg->data_file_directories({tmp.path().string()});
-        {
-            boost::program_options::options_description desc;
-            boost::program_options::options_description_easy_init init(&desc);
-            configurable::append_all(*cfg, init);
-        }
-        cql_test_config test_cfg(cfg);
-        test_cfg.test_sstable_data_format_default = "parquet";
-        return std::make_tuple(test_cfg, ext);
-    };
-    auto flush = [] (cql_test_env& env) {
-        env.db().invoke_on_all([] (replica::database& db) {
-            return db.flush("ks", "t");
-        }).get();
-    };
-    auto expected_rows = [] (int count) {
-        std::vector<std::vector<bytes_opt>> rows;
-        for (int pk = 0; pk < count; ++pk) {
-            rows.push_back({int32_type->decompose(pk), utf8_type->decompose(fmt::format("value {}", pk))});
-        }
-        return rows;
-    };
-    // The live sstables of the table, which are all Parquet sstables whose
-    // Data file does not start or end with the Parquet magic bytes, and
-    // whose checksums are valid. Returns their count.
-    auto check_sstables = [] (cql_test_env& env) {
-        return env.db().map_reduce0([] (replica::database& db) -> future<size_t> {
-            auto& t = db.find_column_family("ks", "t");
-            size_t count = 0;
-            for (const auto& sst : *t.get_sstables()) {
-                BOOST_REQUIRE(sstables::has_parquet_data_file(sst->get_version()));
-                BOOST_REQUIRE(!encryption::encryption_provider(*sst).empty());
-                const auto data = read_whole_file(fs::path(fmt::to_string(sst->get_filename())));
-                BOOST_REQUIRE_GE(data.size(), 8);
-                BOOST_REQUIRE_NE(data.substr(0, 4), "PAR1");
-                BOOST_REQUIRE_NE(data.substr(data.size() - 4), "PAR1");
-                const auto res = co_await sstables::validate_checksums_and_digests(sst, db.get_reader_concurrency_semaphore().make_tracking_only_permit(
-                        nullptr, "test", db::no_timeout, {}));
-                BOOST_REQUIRE(res.status == sstables::validate_checksums_status::valid);
-                BOOST_REQUIRE(res.has_checksum);
-                ++count;
-            }
-            co_return count;
-        }, size_t(0), std::plus<size_t>()).get();
-    };
-
-    {
-        auto [cfg, ext] = make_config();
-        co_await do_with_cql_env_thread([&] (cql_test_env& env) {
-            env.execute_cql(fmt::format("CREATE TABLE ks.t (pk int PRIMARY KEY, v text) WITH scylla_encryption_options = {{{}}}", options)).get();
-            // Compaction runs only when the test asks for it, so that it
-            // does not remove the sstables that check_sstables() reads.
-            env.db().invoke_on_all([] (replica::database& db) {
-                return db.find_column_family("ks", "t").disable_auto_compaction();
-            }).get();
-            for (int round = 0; round < 2; ++round) {
-                for (int pk = round * 50; pk < round * 50 + 50; ++pk) {
-                    env.execute_cql(fmt::format("INSERT INTO ks.t (pk, v) VALUES ({}, 'value {}')", pk, pk)).get();
-                }
-                flush(env);
-            }
-            BOOST_REQUIRE_GT(check_sstables(env), 0);
-            assert_that(env.execute_cql("SELECT pk, v FROM ks.t").get()).is_rows().with_rows_ignore_order(expected_rows(100));
-
-            env.db().invoke_on_all([] (replica::database& db) {
-                return db.find_column_family("ks", "t").compact_all_sstables(tasks::make_empty_task_info());
-            }).get();
-            BOOST_REQUIRE_GT(check_sstables(env), 0);
-            assert_that(env.execute_cql("SELECT pk, v FROM ks.t").get()).is_rows().with_rows_ignore_order(expected_rows(100));
-        }, cfg, {}, cql_test_init_configurables{ *ext });
-    }
-    {
-        auto [cfg, ext] = make_config();
-        co_await do_with_cql_env_thread([&] (cql_test_env& env) {
-            env.db().invoke_on_all([] (replica::database& db) {
-                return db.find_column_family("ks", "t").disable_auto_compaction();
-            }).get();
-            BOOST_REQUIRE_GT(check_sstables(env), 0);
-            assert_that(env.execute_cql("SELECT pk, v FROM ks.t").get()).is_rows().with_rows_ignore_order(expected_rows(100));
-        }, cfg, {}, cql_test_init_configurables{ *ext });
-    }
-}
-
 // Writes a commitlog segment with a single entry to `dir` and returns its path.
 static fs::path write_commitlog_segment(const fs::path& dir, const db::extensions& exts) {
     fs::create_directories(dir);
@@ -913,6 +820,367 @@ SEASTAR_TEST_CASE(test_replicated_provider) {
 
 SEASTAR_TEST_CASE(test_replicated_provider_many_tables) {
     co_await do_test_replicated_provider(100, 5);
+}
+
+// The pieces of Parquet modular encryption: key derivation, key wrapping,
+// and the Scylla.db attribute.
+SEASTAR_THREAD_TEST_CASE(test_parquet_keys) {
+    namespace pk = encryption::parquet_keys;
+    // RFC 5869, test case 3: no salt and no info.
+    BOOST_REQUIRE_EQUAL(to_hex(pk::hkdf_sha256(bytes(22, bytes::value_type(0x0b)), "", 42)),
+            "8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8");
+    const auto scylla_key = bytes(16, bytes::value_type(7));
+    const pk::kek kek(scylla_key);
+    BOOST_REQUIRE_EQUAL(kek.key.size(), 32);
+    BOOST_REQUIRE(kek.key.view() == pk::hkdf_sha256(scylla_key, "scylla parquet kek v1", 32));
+    BOOST_REQUIRE_EQUAL(kek.id, pk::hkdf_sha256(scylla_key, "scylla parquet kek id v1", 16));
+    BOOST_REQUIRE(pk::kek(bytes(32, bytes::value_type(7))).id != kek.id);
+
+    BOOST_REQUIRE_EQUAL(pk::dek_length(0), 16);
+    BOOST_REQUIRE_EQUAL(pk::dek_length(128), 16);
+    BOOST_REQUIRE_EQUAL(pk::dek_length(129), 24);
+    BOOST_REQUIRE_EQUAL(pk::dek_length(192), 24);
+    BOOST_REQUIRE_EQUAL(pk::dek_length(256), 32);
+    BOOST_REQUIRE_EQUAL(pk::dek_length(1024), 32);
+
+    for (size_t length : {16, 24, 32}) {
+        const auto dek = sstables::parquet::data_key::generate(length);
+        auto wrapped = pk::wrap(kek, dek);
+        BOOST_REQUIRE_EQUAL(wrapped.size(), 12 + length + 16);
+        BOOST_REQUIRE(pk::wrap(kek, dek) != wrapped);
+        BOOST_REQUIRE(pk::unwrap(kek, wrapped).view() == dek.view());
+        BOOST_REQUIRE_THROW(pk::unwrap(pk::kek(bytes(16, bytes::value_type(8))), wrapped), std::runtime_error);
+        wrapped[13] ^= 1;
+        BOOST_REQUIRE_THROW(pk::unwrap(kek, wrapped), std::runtime_error);
+
+        const pk::dek_attribute a{.kek_id = kek.id, .key = pk::wrap(kek, dek)};
+        const auto v = a.serialize();
+        BOOST_REQUIRE_EQUAL(v[0], 1);
+        BOOST_REQUIRE_EQUAL(v[1], 0);
+        const auto parsed = pk::dek_attribute::parse(v);
+        BOOST_REQUIRE(!parsed.unwrapped);
+        BOOST_REQUIRE_EQUAL(parsed.kek_id, kek.id);
+        BOOST_REQUIRE(pk::unwrap(kek, parsed.key).view() == dek.view());
+
+        const pk::dek_attribute plain{.unwrapped = true, .key = bytes(dek.view())};
+        const auto pv = plain.serialize();
+        BOOST_REQUIRE_EQUAL(pv[1], 1);
+        const auto pparsed = pk::dek_attribute::parse(pv);
+        BOOST_REQUIRE(pparsed.unwrapped);
+        BOOST_REQUIRE_EQUAL(pparsed.kek_id, bytes(16, bytes::value_type(0)));
+        BOOST_REQUIRE_EQUAL(pparsed.key, bytes(dek.view()));
+    }
+    auto invalid = pk::dek_attribute{.kek_id = kek.id, .key = pk::wrap(kek, sstables::parquet::data_key::generate(16))}.serialize();
+    BOOST_REQUIRE_THROW(pk::dek_attribute::parse(bytes_view(invalid).substr(0, 17)), std::invalid_argument);
+    BOOST_REQUIRE_THROW(pk::dek_attribute::parse(bytes_view(invalid).substr(0, invalid.size() - 1)), std::invalid_argument);
+    invalid[0] = 2;
+    BOOST_REQUIRE_THROW(pk::dek_attribute::parse(invalid), std::invalid_argument);
+    invalid[0] = 1;
+    invalid[1] = 2;
+    BOOST_REQUIRE_THROW(pk::dek_attribute::parse(invalid), std::invalid_argument);
+
+    const auto [master, blob] = pk::split_kms_key_id(to_bytes("arn:aws:kms:x:1:key/k:YWJj"));
+    BOOST_REQUIRE_EQUAL(master, "arn:aws:kms:x:1:key/k");
+    BOOST_REQUIRE_EQUAL(blob, "YWJj");
+    BOOST_REQUIRE_THROW(pk::split_kms_key_id(to_bytes("nocolon")), std::invalid_argument);
+}
+
+namespace {
+
+// A table with Parquet sstables and encryption at rest, under one provider.
+struct parquet_encryption_test {
+    const tmpdir& tmp;
+    std::string options;
+    std::string extra_yaml;
+    // The `kmsInstanceID` of the key material.
+    std::string kms_instance_id;
+    // The Scylla key of the table, if the test can read it.
+    std::function<bytes()> scylla_key;
+};
+
+using sstables::parquet_encryption_scheme;
+
+std::string_view scheme_name(parquet_encryption_scheme scheme) {
+    return scheme == parquet_encryption_scheme::modular ? "modular" : "file";
+}
+
+// The PKMT1 key material in a Parquet Data file with modular encryption: the
+// key metadata of FileCryptoMetaData, which is not encrypted.
+rjson::value key_material(const std::string& data) {
+    const auto start = data.find("{\"keyMaterialType\"");
+    BOOST_REQUIRE(start != std::string::npos);
+    // The JSON object is flat.
+    const auto end = data.find('}', start);
+    BOOST_REQUIRE(end != std::string::npos);
+    return rjson::parse(std::string_view(data).substr(start, end + 1 - start));
+}
+
+// The `encryption_info` attributes of the encryption extension for `sst`.
+std::map<sstring, sstring> encryption_info(const sstables::sstable& sst) {
+    for (auto* ext : sst.manager().file_io_extensions()) {
+        auto attrs = ext->get_attributes(sst);
+        if (auto i = attrs.find("encryption_info"); i != attrs.end()) {
+            return std::get<std::map<sstring, sstring>>(i->second);
+        }
+    }
+    return {};
+}
+
+// Checks a live sstable of a table whose Data file uses `scheme`.
+void check_parquet_sstable(const parquet_encryption_test& t, const sstables::shared_sstable& sst, parquet_encryption_scheme scheme) {
+    namespace pk = encryption::parquet_keys;
+    BOOST_REQUIRE(sstables::has_parquet_data_file(sst->get_version()));
+    BOOST_REQUIRE(!encryption::encryption_provider(*sst).empty());
+    const auto data = read_whole_file(fs::path(fmt::to_string(sst->get_filename())));
+    BOOST_REQUIRE_GE(data.size(), 8);
+    const auto* attrs = sst->get_scylla_metadata()->get_extension_attributes();
+    BOOST_REQUIRE(attrs);
+    const auto dek_attr = attrs->map.find(sstables::disk_string<uint32_t>{to_bytes("scylla_parquet_dek")});
+    // Every other component keeps file-level encryption.
+    auto info = encryption_info(*sst);
+    BOOST_REQUIRE_EQUAL(info["parquet_encryption"], scheme_name(scheme));
+    BOOST_REQUIRE(info["components"].find("Statistics") != sstring::npos);
+    BOOST_REQUIRE(info["components"].find("Partitions") != sstring::npos);
+
+    if (scheme == parquet_encryption_scheme::file) {
+        BOOST_REQUIRE(dek_attr == attrs->map.end());
+        BOOST_REQUIRE_NE(data.substr(0, 4), "PAR1");
+        BOOST_REQUIRE_NE(data.substr(0, 4), "PARE");
+        BOOST_REQUIRE_NE(data.substr(data.size() - 4), "PAR1");
+        return;
+    }
+
+    // The Data file on disk is a Parquet file with an encrypted footer.
+    BOOST_REQUIRE_EQUAL(data.substr(0, 4), "PARE");
+    BOOST_REQUIRE_EQUAL(data.substr(data.size() - 4), "PARE");
+    BOOST_REQUIRE_EQUAL(info["parquet_data_key"], "wrapped");
+
+    BOOST_REQUIRE(dek_attr != attrs->map.end());
+    const auto& raw = dek_attr->second.value;
+    BOOST_REQUIRE_EQUAL(raw[0], 1);
+    BOOST_REQUIRE_EQUAL(raw[1], 0);
+    const auto a = pk::dek_attribute::parse(raw);
+    BOOST_REQUIRE_EQUAL(info["parquet_kek_id"], to_hex(a.kek_id));
+
+    const auto m = key_material(data);
+    BOOST_REQUIRE_EQUAL(rjson::to_string_view(m["keyMaterialType"]), "PKMT1");
+    BOOST_REQUIRE(m["internalStorage"].GetBool());
+    BOOST_REQUIRE(m["isFooterKey"].GetBool());
+    BOOST_REQUIRE(m["doubleWrapping"].GetBool());
+    BOOST_REQUIRE_EQUAL(rjson::to_string_view(m["kmsInstanceID"]), t.kms_instance_id);
+    BOOST_REQUIRE(!rjson::to_string_view(m["kmsInstanceURL"]).empty());
+    BOOST_REQUIRE(!rjson::to_string_view(m["masterKeyID"]).empty());
+    BOOST_REQUIRE(m["wrappedKEK"].IsString());
+    BOOST_REQUIRE_EQUAL(base64_decode(sstring(rjson::to_string_view(m["keyEncryptionKeyID"]))), a.kek_id);
+    BOOST_REQUIRE_EQUAL(rjson::to_string_view(m["scyllaCipherAlgorithm"]), "AES/CBC/PKCS5Padding");
+    BOOST_REQUIRE_EQUAL(m["scyllaSecretKeyStrength"].GetInt(), 128);
+    BOOST_REQUIRE_EQUAL(rjson::to_string_view(m["scyllaWriterHostID"]), fmt::to_string(sst->manager().get_local_host_id()));
+    // The node that writes the sstable also holds it, so both copies are
+    // wrapped under the same key.
+    const auto wrapped_in_file = base64_decode(sstring(rjson::to_string_view(m["wrappedDEK"])));
+    BOOST_REQUIRE_EQUAL(wrapped_in_file, a.key);
+
+    if (t.scylla_key) {
+        const pk::kek kek(t.scylla_key());
+        BOOST_REQUIRE_EQUAL(kek.id, a.kek_id);
+        const auto dek = pk::unwrap(kek, a.key);
+        BOOST_REQUIRE_EQUAL(dek.size(), 16);
+        BOOST_REQUIRE(pk::unwrap(kek, wrapped_in_file).view() == dek.view());
+        if (const auto* e = sst->get_parquet_encryption()) {
+            BOOST_REQUIRE(e->key.view() == dek.view());
+        }
+    }
+}
+
+// Writes, compacts, rewrites the Statistics of, and reads a table with
+// Parquet sstables under `t` with `first`, then again after a restart,
+// and then switches the table to `second`. Each new sstable follows the
+// scheme of the table.
+future<> test_parquet_encryption(const parquet_encryption_test& t, parquet_encryption_scheme first, parquet_encryption_scheme second) {
+    auto make_config = [&] {
+        auto ext = std::make_shared<db::extensions>();
+        auto cfg = seastar::make_shared<db::config>(ext);
+        cfg->data_file_directories({t.tmp.path().string()});
+        {
+            boost::program_options::options_description desc;
+            boost::program_options::options_description_easy_init init(&desc);
+            configurable::append_all(*cfg, init);
+        }
+        if (!t.extra_yaml.empty()) {
+            cfg->read_from_yaml(t.extra_yaml);
+        }
+        cql_test_config test_cfg(cfg);
+        test_cfg.test_sstable_data_format_default = "parquet";
+        return std::make_tuple(test_cfg, ext);
+    };
+    auto flush = [] (cql_test_env& env) {
+        env.db().invoke_on_all([] (replica::database& db) {
+            return db.flush("ks", "t");
+        }).get();
+    };
+    auto compact = [] (cql_test_env& env) {
+        env.db().invoke_on_all([] (replica::database& db) {
+            return db.find_column_family("ks", "t").compact_all_sstables(tasks::make_empty_task_info());
+        }).get();
+    };
+    auto expected_rows = [] (int count) {
+        std::vector<std::vector<bytes_opt>> rows;
+        for (int pk = 0; pk < count; ++pk) {
+            rows.push_back({int32_type->decompose(pk), utf8_type->decompose(fmt::format("value {}", pk))});
+        }
+        return rows;
+    };
+    auto insert = [] (cql_test_env& env, int from, int to) {
+        for (int pk = from; pk < to; ++pk) {
+            env.execute_cql(fmt::format("INSERT INTO ks.t (pk, v) VALUES ({}, 'value {}')", pk, pk)).get();
+        }
+    };
+    auto check_rows = [&] (cql_test_env& env, int count) {
+        assert_that(env.execute_cql("SELECT pk, v FROM ks.t").get()).is_rows().with_rows_ignore_order(expected_rows(count));
+    };
+    // Checks the live sstables of the table, which all use `scheme`, and
+    // validates their checksums. Returns their count.
+    auto check_sstables = [&t] (cql_test_env& env, parquet_encryption_scheme scheme) {
+        return env.db().map_reduce0([&t, scheme] (replica::database& db) -> future<size_t> {
+            auto& table = db.find_column_family("ks", "t");
+            size_t count = 0;
+            for (const auto& sst : *table.get_sstables()) {
+                check_parquet_sstable(t, sst, scheme);
+                const auto res = co_await sstables::validate_checksums_and_digests(sst, db.get_reader_concurrency_semaphore().make_tracking_only_permit(
+                        nullptr, "test", db::no_timeout, {}));
+                BOOST_REQUIRE(res.status == sstables::validate_checksums_status::valid);
+                BOOST_REQUIRE(res.has_checksum);
+                ++count;
+            }
+            co_return count;
+        }, size_t(0), std::plus<size_t>()).get();
+    };
+    // Rewrites the Statistics of every sstable, as an update of repaired_at
+    // does, and opens the result again from disk.
+    auto rewrite_statistics = [&t] (cql_test_env& env, parquet_encryption_scheme scheme) {
+        env.db().invoke_on_all([&t, scheme] (replica::database& db) -> future<> {
+            auto& cf = db.find_column_family("ks", "t");
+            for (auto sst : *cf.get_sstables()) {
+                auto modifier = [] (sstables::sstable& s) {
+                    s.update_repaired_at(s.get_stats_metadata().repaired_at + 1);
+                };
+                auto rewritten = co_await cf.get_compaction_manager().perform_component_rewrite(
+                        cf.compaction_group_view_for_sstable(sst), tasks::make_empty_task_info(),
+                        [&sst] (const sstables::shared_sstable& candidate) { return candidate == sst; },
+                        sstables::component_type::Statistics, modifier, sstables::update_sstable_id::no);
+                auto new_sst = rewritten.at(sst);
+                auto reloaded = cf.get_sstables_manager().make_sstable(cf.schema(), cf.get_table_storage(), new_sst->generation(),
+                        new_sst->state(), new_sst->get_version());
+                co_await reloaded->load(cf.schema()->get_sharder());
+                check_parquet_sstable(t, reloaded, scheme);
+                BOOST_REQUIRE_EQUAL(reloaded->get_stats_metadata().repaired_at, new_sst->get_stats_metadata().repaired_at);
+            }
+        }).get();
+    };
+    auto set_scheme = [] (cql_test_env& env, parquet_encryption_scheme scheme) {
+        env.execute_cql(fmt::format("ALTER TABLE ks.t WITH parquet_encryption = '{}'", scheme_name(scheme))).get();
+    };
+    // Compaction runs only when the test asks for it, so that it does not
+    // remove the sstables that check_sstables() reads.
+    auto disable_auto_compaction = [] (cql_test_env& env) {
+        env.db().invoke_on_all([] (replica::database& db) {
+            return db.find_column_family("ks", "t").disable_auto_compaction();
+        }).get();
+    };
+
+    {
+        auto [cfg, ext] = make_config();
+        co_await do_with_cql_env_thread([&] (cql_test_env& env) {
+            env.execute_cql(fmt::format("CREATE TABLE ks.t (pk int PRIMARY KEY, v text) WITH scylla_encryption_options = {{{}}}", t.options)).get();
+            set_scheme(env, first);
+            disable_auto_compaction(env);
+            for (int round = 0; round < 2; ++round) {
+                insert(env, round * 50, round * 50 + 50);
+                flush(env);
+            }
+            BOOST_REQUIRE_GT(check_sstables(env, first), 0);
+            check_rows(env, 100);
+            compact(env);
+            BOOST_REQUIRE_GT(check_sstables(env, first), 0);
+            check_rows(env, 100);
+            rewrite_statistics(env, first);
+            check_rows(env, 100);
+        }, cfg, {}, cql_test_init_configurables{ *ext });
+    }
+    {
+        auto [cfg, ext] = make_config();
+        co_await do_with_cql_env_thread([&] (cql_test_env& env) {
+            disable_auto_compaction(env);
+            BOOST_REQUIRE_GT(check_sstables(env, first), 0);
+            check_rows(env, 100);
+            // Nothing falls back from one scheme to the other: a flush and
+            // a compaction write the scheme of the table.
+            set_scheme(env, second);
+            insert(env, 100, 150);
+            flush(env);
+            compact(env);
+            BOOST_REQUIRE_GT(check_sstables(env, second), 0);
+            check_rows(env, 150);
+        }, cfg, {}, cql_test_init_configurables{ *ext });
+    }
+}
+
+// The Scylla key in a key file of the local-file provider, for the cipher
+// and the key strength of the test tables.
+bytes local_file_key(const fs::path& keyfile) {
+    std::istringstream lines(read_whole_file(keyfile));
+    std::string line;
+    while (std::getline(lines, line)) {
+        if (line.starts_with("AES/CBC/PKCS5Padding:128:")) {
+            return base64_decode(sstring(line.substr(line.rfind(':') + 1)));
+        }
+    }
+    BOOST_FAIL(fmt::format("No key in {}", keyfile.string()));
+    return {};
+}
+
+parquet_encryption_test local_file_parquet_test(const tmpdir& tmp) {
+    const auto keyfile = tmp.path() / "secret_key";
+    return parquet_encryption_test{
+        .tmp = tmp,
+        .options = local_key_options(keyfile),
+        .kms_instance_id = "scylla:local",
+        .scylla_key = [keyfile] { return local_file_key(keyfile); },
+    };
+}
+
+} // anonymous namespace
+
+// A table with Parquet sstables and the local-file provider. With `modular`,
+// the Data file on disk is a Parquet file with modular encryption, whose
+// key is wrapped in Scylla.db and in the file under a key derived from the
+// table's key. With `file`, the Data file is wrapped like every other
+// component. Both work for writes, reads, checksum validation, compaction,
+// the rewrite of a component, and a restart, and switching the table
+// converts it at the next compaction.
+SEASTAR_TEST_CASE(test_parquet_sstables_modular_encryption) {
+    tmpdir tmp;
+    co_await test_parquet_encryption(local_file_parquet_test(tmp), parquet_encryption_scheme::modular, parquet_encryption_scheme::file);
+}
+
+SEASTAR_TEST_CASE(test_parquet_sstables_file_encryption) {
+    tmpdir tmp;
+    co_await test_parquet_encryption(local_file_parquet_test(tmp), parquet_encryption_scheme::file, parquet_encryption_scheme::modular);
+}
+
+// The same with the replicated provider, whose key metadata names the key
+// by its UUID in the keys table.
+SEASTAR_TEST_CASE(test_parquet_sstables_replicated_provider) {
+    tmpdir tmp;
+    const auto sysdir = tmp.path() / "system_keys";
+    co_await create_key_file(sysdir / "system_key", {{"AES/CBC/PKCSPadding", 256}});
+    co_await test_parquet_encryption(parquet_encryption_test{
+        .tmp = tmp,
+        .options = fmt::format("'key_provider': 'ReplicatedKeyProviderFactory', 'system_key_file': 'system_key', 'secret_key_file': '{}', "
+                "'cipher_algorithm':'AES/CBC/PKCS5Padding', 'secret_key_strength': 128", (tmp.path() / "secret_key").string()),
+        .extra_yaml = fmt::format("system_key_directory: {}", sysdir.string()),
+        .kms_instance_id = "scylla:replicated",
+    }, parquet_encryption_scheme::modular, parquet_encryption_scheme::file);
 }
 
 static const timeout_config rkp_db_timeout_config {
@@ -1415,6 +1683,28 @@ SEASTAR_FIXTURE_TEST_CASE(test_kms_provider_with_master_key_in_cf, local_aws_kms
     co_await test_provider(fmt::format("'key_provider': 'KmsKeyProviderFactory', 'kms_host': 'kms_test', 'master_key': '{}', 'cipher_algorithm':'AES/CBC/PKCS5Padding', 'secret_key_strength': 128", kms_key_alias)
         , tmp, yaml
         );
+}
+
+// A table with Parquet sstables and modular encryption under AWS KMS. The key
+// metadata names the AWS key and holds the KMS blob of the table's key.
+SEASTAR_FIXTURE_TEST_CASE(test_kms_provider_parquet_sstables, local_aws_kms_wrapper, *check_run_test_decorator("ENABLE_KMS_TEST", true)) {
+    tmpdir tmp;
+    auto yaml = fmt::format(R"foo(
+        kms_hosts:
+            kms_test:
+                master_key: {0}
+                aws_region: {1}
+                aws_profile: {2}
+                endpoint: '{3}'
+                )foo"
+        , kms_key_alias, kms_aws_region, kms_aws_profile, endpoint
+    );
+    co_await test_parquet_encryption(parquet_encryption_test{
+        .tmp = tmp,
+        .options = "'key_provider': 'KmsKeyProviderFactory', 'kms_host': 'kms_test', 'cipher_algorithm':'AES/CBC/PKCS5Padding', 'secret_key_strength': 128",
+        .extra_yaml = yaml,
+        .kms_instance_id = "scylla:aws",
+    }, parquet_encryption_scheme::modular, parquet_encryption_scheme::file);
 }
 
 SEASTAR_FIXTURE_TEST_CASE(test_kms_provider_with_broken_algo, local_aws_kms_wrapper, *check_run_test_decorator("ENABLE_KMS_TEST", true)) {
@@ -1931,6 +2221,25 @@ static future<> do_test_azure_provider_with_secret(const azure_test_env& azure) 
     );
 
     co_await test_provider("'key_provider': 'AzureKeyProviderFactory', 'azure_host': 'azure_test', 'cipher_algorithm':'AES/CBC/PKCS5Padding', 'secret_key_strength': 128", tmp, yaml);
+}
+
+// A table with Parquet sstables and modular encryption under Azure Key Vault.
+SEASTAR_FIXTURE_TEST_CASE(test_azure_provider_parquet_sstables, local_azure_kms_wrapper, *check_azure_mock_test_decorator()) {
+    tmpdir tmp;
+    auto yaml = fmt::format(R"foo(
+        azure_hosts:
+            azure_test:
+                master_key: {0}
+                imds_endpoint: {1}
+                )foo"
+        , key_name, imds_endpoint
+    );
+    co_await test_parquet_encryption(parquet_encryption_test{
+        .tmp = tmp,
+        .options = "'key_provider': 'AzureKeyProviderFactory', 'azure_host': 'azure_test', 'cipher_algorithm':'AES/CBC/PKCS5Padding', 'secret_key_strength': 128",
+        .extra_yaml = yaml,
+        .kms_instance_id = "scylla:azure",
+    }, parquet_encryption_scheme::modular, parquet_encryption_scheme::file);
 }
 
 SEASTAR_FIXTURE_TEST_CASE(test_azure_provider_with_secret, local_azure_kms_wrapper, *check_azure_mock_test_decorator()) {

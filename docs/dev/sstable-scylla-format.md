@@ -181,6 +181,24 @@ attributes:
   file-level encryption, other than the Data file, as a 32-bit
   little-endian integer. Bit `i` stands for the component type with the
   value `i` of `sstables::component_type`.
+- `scylla_parquet_dek`: the data encryption key of a Parquet Data file with
+  modular encryption (`sstable-parquet-format.md`, section 3.11). When it is
+  present, the Data file has no file-level encryption.
+
+The value of `scylla_parquet_dek` is:
+
+    scylla_parquet_dek = version flags kek_id key
+    version = byte     // 1
+    flags = byte       // bit 0: unwrapped. The other bits are 0.
+    kek_id = byte[16]  // the KEK ID, or zeros when unwrapped
+    key = byte*        // the rest of the value
+
+Without the unwrapped flag, `key` is the wrapped DEK: the nonce (12 bytes),
+the AES-256-GCM ciphertext of the DEK (16, 24, or 32 bytes), and the tag (16
+bytes), under the key-encryption key that HKDF derives from the key of the
+sstable's encryption options and `scylla_key_id`. With the unwrapped flag,
+`key` is the DEK itself. That form is for a node without encryption
+configured for the table that receives the sstable by file streaming.
 
 ## run_identifier subcomponent
 

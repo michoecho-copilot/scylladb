@@ -12,6 +12,7 @@
 
 #include "gcp_key_provider.hh"
 #include "gcp_host.hh"
+#include "parquet_encryption.hh"
 
 namespace encryption {
 
@@ -31,6 +32,22 @@ public:
         return _gcp_host->get_or_create_key(info, &_oov).then([](std::tuple<key_ptr, opt_bytes> k_id) {
             return make_ready_future<std::tuple<key_ptr, opt_bytes>>(k_id);
         });
+    }
+    parquet_kms_info parquet_kms(const opt_bytes& id) const override {
+        // The key ID is "<key ring>/<key name>:<base64 KMS blob>" (see gcp_host.cc).
+        auto [key, blob] = id ? parquet_keys::split_kms_key_id(*id) : std::pair<sstring, sstring>{};
+        const auto& o = _gcp_host->options();
+        sstring master_key_id;
+        if (auto slash = key.find_last_of('/'); slash != sstring::npos) {
+            master_key_id = seastar::format("projects/{}/locations/{}/keyRings/{}/cryptoKeys/{}",
+                    o.gcp_project_id, o.gcp_location, key.substr(0, slash), key.substr(slash + 1));
+        }
+        return parquet_kms_info{
+            .kms_instance_id = "scylla:gcp",
+            .kms_instance_url = o.endpoint.empty() ? sstring("https://cloudkms.googleapis.com") : sstring(o.endpoint),
+            .master_key_id = std::move(master_key_id),
+            .wrapped_kek = std::move(blob),
+        };
     }
     void print(std::ostream& os) const override {
         os << _name;

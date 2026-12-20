@@ -3104,8 +3104,11 @@ def test_scylla_sstable_parquet_decompress(cql, scylla_path):
 
 
 def test_scylla_sstable_parquet_encrypted(cql, scylla_path):
-    """File-level encryption wraps a Parquet Data file as any other component:
-    the file on disk is not a Parquet file, and scylla-sstable reads it as it
+    """Encryption at rest encrypts a Parquet Data file with Parquet modular
+    encryption (the default of the parquet_encryption option, which the tool
+    cannot change): the file on disk is a Parquet file with an encrypted
+    footer, whose key metadata names the key file. scylla-sstable takes the
+    key of the Data file from Scylla.db, and reads and validates it as it
     reads an encrypted native sstable."""
     with tempfile.TemporaryDirectory() as tmp_dir:
         schema_file, plain, _ = write_parquet_test_sstables(scylla_path, tmp_dir)
@@ -3126,7 +3129,13 @@ def test_scylla_sstable_parquet_encrypted(cql, scylla_path):
             assert f.read(4) == b"PAR1"
         with open(encrypted, "rb") as f:
             data = f.read()
-            assert data[:4] != b"PAR1" and data[-4:] != b"PAR1"
+            assert data[:4] == b"PARE" and data[-4:] == b"PARE"
+            assert b'"kmsInstanceID":"scylla:local"' in data
+            assert f'"masterKeyID":"{key_file}"'.encode() in data
+
+        metadata = sstable_json(scylla_path, "dump-scylla-metadata", encrypted, "--schema-file", encrypted_schema_file)
+        attributes = metadata["extension_attributes"]
+        assert "scylla_parquet_dek" in attributes and "scylla_encryption_options" in attributes
 
         schema_args = ["--schema-file", encrypted_schema_file]
         assert dump_data(scylla_path, encrypted, *schema_args) == dump_data(scylla_path, plain, "--schema-file", schema_file)

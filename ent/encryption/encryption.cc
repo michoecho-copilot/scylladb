@@ -35,6 +35,7 @@
 #include "utils/to_string.hh"
 
 #include "encryption.hh"
+#include "parquet_encryption.hh"
 #include "symmetric_key.hh"
 #include "local_file_provider.hh"
 #include "replicated_key_provider.hh"
@@ -55,6 +56,9 @@
 #include "serializer_impl.hh"
 #include "schema/schema.hh"
 #include "sstables/sstables.hh"
+#include "sstables/sstables_manager.hh"
+#include "sstables/exceptions.hh"
+#include "sstables/parquet/encryption.hh"
 #include "service/storage_service.hh"
 #include "service/migration_manager.hh"
 #include "db/commitlog/commitlog_extensions.hh"
@@ -230,6 +234,10 @@ static const sstring encryption_attribute = "scylla_encryption_options";
 
 static inline const sstring key_id_attribute = "scylla_key_id";
 static inline const sstring encrypted_components_attribute = "encrypted_components";
+// The key of a Parquet Data file with modular encryption: see
+// parquet_encryption.hh. When it is present, the Data file is not wrapped
+// with file-level encryption.
+static inline const sstring parquet_dek_attribute = "scylla_parquet_dek";
 
 static inline const sstables::disk_string<uint32_t> encryption_attribute_ds{
     bytes{encryption_attribute.begin(), encryption_attribute.end()}
@@ -239,6 +247,9 @@ static inline const sstables::disk_string<uint32_t> key_id_attribute_ds{
 };
 static inline const sstables::disk_string<uint32_t> encrypted_components_attribute_ds{
     bytes{encrypted_components_attribute.begin(), encrypted_components_attribute.end()}
+};
+static inline const sstables::disk_string<uint32_t> parquet_dek_attribute_ds{
+    bytes{parquet_dek_attribute.begin(), parquet_dek_attribute.end()}
 };
 
 key_info get_key_info(const options& map) {
@@ -627,6 +638,12 @@ public:
     bool should_delay_read(const opt_bytes& id) {
         return _provider->should_delay_read(id);
     }
+    const key_info& info() const noexcept {
+        return _info;
+    }
+    const key_provider& provider() const noexcept {
+        return *_provider;
+    }
     size_t key_block_size() {
         if (!_key_block_size) {
             _key_block_size = symmetric_key(_info).block_size();
@@ -684,10 +701,23 @@ public:
         }
 
         auto i = exta->map.find(encryption_attribute_ds);
+        auto pq = exta->map.find(parquet_dek_attribute_ds);
         if (i == exta->map.end()) {
-            return {};
+            // A Parquet Data file whose key is stored unwrapped, by a node
+            // without encryption configured for the table.
+            if (pq == exta->map.end()) {
+                return {};
+            }
+            attr_value_map res;
+            res["encryption_info"] = parquet_attributes(pq->second.value);
+            return res;
         }
         auto opts = encryption_schema_extension::parse_options(i->second.value);
+        if (pq != exta->map.end()) {
+            opts.merge(parquet_attributes(pq->second.value));
+        } else if (sstables::has_parquet_data_file(sst.get_version())) {
+            opts["parquet_encryption"] = "file";
+        }
 
         if (exta->map.count(key_id_attribute_ds)) {
             auto id = exta->map.at(key_id_attribute_ds).value;
@@ -728,6 +758,23 @@ public:
         return res;
     }
 
+    // The attributes of a Parquet Data file with modular encryption. Keys are
+    // not shown.
+    static std::map<sstring, sstring> parquet_attributes(const bytes& value) {
+        std::map<sstring, sstring> res;
+        res["parquet_encryption"] = "modular";
+        try {
+            auto a = parquet_keys::dek_attribute::parse(value);
+            res["parquet_data_key"] = a.unwrapped ? "unwrapped" : "wrapped";
+            if (!a.unwrapped) {
+                res["parquet_kek_id"] = to_hex(a.kek_id);
+            }
+        } catch (const std::invalid_argument& e) {
+            res["parquet_data_key"] = seastar::format("invalid: {}", e.what());
+        }
+        return res;
+    }
+
     void validate_new_table(const schema& s) const override {
         // logstor writes its files without this extension, so it would keep the data in plain text (SCYLLADB-2394).
         if (s.logstor_enabled() && _ctxt->get_global_user_encryption()) {
@@ -737,18 +784,30 @@ public:
         }
     }
 
+    static const sstables::scylla_metadata::extension_attributes* get_extension_attributes(const sstables::sstable& sst) {
+        const auto& sc = sst.get_shared_components();
+        return sc.scylla_metadata ? sc.scylla_metadata->get_extension_attributes() : nullptr;
+    }
+
+    // Whether the Data file of `sst` has Parquet modular encryption, so that
+    // file-level encryption does not apply to it.
+    static bool has_parquet_dek(const sstables::sstable& sst) {
+        const auto* ext_attr = get_extension_attributes(sst);
+        return ext_attr && ext_attr->map.contains(parquet_dek_attribute_ds);
+    }
+
     std::tuple<opt_bytes, shared_ptr<encryption_schema_extension>> get_encryption_schema_extension(const sstables::sstable& sst,
                                                                                                    sstables::component_type type) const {
-        const auto& sc = sst.get_shared_components();
-        if (!sc.scylla_metadata) {
-            return {};
-        }
-        const auto* ext_attr = sc.scylla_metadata->get_extension_attributes();
+        const auto* ext_attr = get_extension_attributes(sst);
         if (!ext_attr) {
             return {};
         }
 
         bool ok = ext_attr->map.contains(encryption_attribute_ds);
+        // The codec encrypts a Data file with Parquet modular encryption.
+        if (ok && type == sstables::component_type::Data && ext_attr->map.contains(parquet_dek_attribute_ds)) {
+            ok = false;
+        }
         if (ok && type != sstables::component_type::Data) {
             ok = (ser::deserialize_from_buffer(ext_attr->map.at(encrypted_components_attribute_ds).value, std::type_identity<uint32_t>{}, 0) & (1 << static_cast<int>(type))) > 0;
         }
@@ -822,8 +881,24 @@ public:
             apply(std::move(k));
             co_return true;
         }
+        // parquet_encryption_for_write() chose Parquet modular encryption
+        // for the Data file, so the codec encrypts it.
+        if (type == sstables::component_type::Data && has_parquet_dek(sst)) {
+            logg.debug("Write sstable component {} with Parquet modular encryption", sst.component_basename(type));
+            co_return false;
+        }
+        auto wk = co_await key_for_write(sst, type);
+        if (!wk) {
+            co_return false;
+        }
+        apply(std::move(wk->key));
+        co_return true;
+    }
+
+    // The schema extension that encrypts the new components of `sst`: the
+    // table's, or the node's user encryption.
+    shared_ptr<encryption_schema_extension> write_extension(const sstables::sstable& sst) const {
         auto s = sst.get_schema();
-        shared_ptr<encryption_schema_extension> esx;
         auto e = s->extensions().find(encryption_attribute);
         // #4844 - don't allow schema encryption to be used for writing
         // iff it is disallowed by config -> placeholder here
@@ -831,10 +906,24 @@ public:
         //  is unavailable/non-creatable at load time a dummy object is inserted
         // )
         if (e != s->extensions().end() && !e->second->is_placeholder()) {
-            esx = static_pointer_cast<encryption_schema_extension>(e->second);
+            return static_pointer_cast<encryption_schema_extension>(e->second);
         } else if (!is_system_keyspace(s->ks_name())) {
-            esx = _ctxt->get_global_user_encryption();
+            return _ctxt->get_global_user_encryption();
         }
+        return {};
+    }
+
+    struct write_key {
+        shared_ptr<encryption_schema_extension> esx;
+        shared_ptr<symmetric_key> key;
+        opt_bytes id;
+    };
+
+    // The key with which to write component `type` of a new sstable, if
+    // the sstable is encrypted. Records the encryption options and the key
+    // ID in Scylla.db, and `type` among the encrypted components.
+    future<std::optional<write_key>> key_for_write(const sstables::sstable& sst, sstables::component_type type) {
+        auto esx = write_extension(sst);
         if (esx) {
             auto& sc = sst.get_shared_components();
             if (!sc.scylla_metadata) {
@@ -887,13 +976,83 @@ public:
                     // just a marker. see above
                     ext.map[encrypted_components_attribute_ds] = sstables::disk_string<uint32_t>{ser::serialize_to_buffer<bytes>(mask, 0)};
                 }
-                apply(std::move(k));
-                co_return true;
+                co_return write_key{std::move(esx), std::move(k), std::move(id)};
             }
         }
-        co_return false;
+        co_return std::nullopt;
     }
-    
+
+    future<std::optional<sstables::parquet::file_encryption>> parquet_encryption_for_write(const sstables::sstable& sst,
+            sstables::parquet_encryption_scheme scheme) override {
+        if (scheme != sstables::parquet_encryption_scheme::modular || sst.created_by_component_rewrite()) {
+            co_return std::nullopt;
+        }
+        auto wk = co_await key_for_write(sst, sstables::component_type::Data);
+        if (!wk) {
+            co_return std::nullopt;
+        }
+        const parquet_keys::kek kek(wk->key->key());
+        auto dek = sstables::parquet::data_key::generate(parquet_keys::dek_length(wk->esx->info().len));
+        const auto wrapped = parquet_keys::wrap(kek, dek);
+        const auto host_id = sst.manager().get_local_host_id();
+        const auto material = parquet_keys::make_key_material(wk->esx->provider().parquet_kms(wk->id), kek, wrapped, parquet_keys::key_material_info{
+            .cipher = wk->esx->info().alg,
+            .key_strength = wk->esx->info().len,
+            .writer = host_id ? std::make_optional(host_id) : std::nullopt,
+        });
+        auto& ext = sst.get_shared_components().scylla_metadata->get_or_create_extension_attributes();
+        ext.map[parquet_dek_attribute_ds] = sstables::disk_string<uint32_t>{parquet_keys::dek_attribute{.kek_id = kek.id, .key = wrapped}.serialize()};
+        logg.debug("Write sstable {} with Parquet modular encryption using {} (id: {})", sst.get_filename(), *wk->esx, wk->id);
+        co_return sstables::parquet::file_encryption{
+            .key = std::move(dek),
+            .key_metadata = bytes(to_bytes_view(std::string_view(material))),
+        };
+    }
+
+    future<std::optional<sstables::parquet::data_key>> parquet_key_for_read(const sstables::sstable& sst) override {
+        const auto* ext_attr = get_extension_attributes(sst);
+        if (!ext_attr) {
+            co_return std::nullopt;
+        }
+        auto i = ext_attr->map.find(parquet_dek_attribute_ds);
+        if (i == ext_attr->map.end()) {
+            co_return std::nullopt;
+        }
+        const auto scylla_file = sst.get_filename(sstables::component_type::Scylla);
+        std::optional<parquet_keys::dek_attribute> a;
+        try {
+            a = parquet_keys::dek_attribute::parse(i->second.value);
+        } catch (const std::invalid_argument& e) {
+            throw sstables::malformed_sstable_exception(e.what(), scylla_file);
+        }
+        if (a->unwrapped) {
+            co_return sstables::parquet::data_key(a->key);
+        }
+        if (!ext_attr->map.contains(encryption_attribute_ds)) {
+            throw sstables::malformed_sstable_exception("a wrapped Parquet data key without encryption options", scylla_file);
+        }
+        auto esx = encryption_schema_extension::create(*_ctxt, ext_attr->map.at(encryption_attribute_ds).value);
+        if (!esx) {
+            throw sstables::malformed_sstable_exception("a wrapped Parquet data key without a key provider", scylla_file);
+        }
+        opt_bytes id;
+        if (ext_attr->map.contains(key_id_attribute_ds)) {
+            id = ext_attr->map.at(key_id_attribute_ds).value;
+        }
+        logg.debug("Open sstable {} with Parquet modular encryption using {} (id: {})", sst.get_filename(), *esx, id);
+        auto k = co_await esx->key_for_read(std::move(id));
+        const parquet_keys::kek kek(k->key());
+        if (kek.id != a->kek_id) {
+            throw std::runtime_error(seastar::format("{}: the key that encryption at rest resolves for the sstable is not the key"
+                    " that wraps the key of its Parquet Data file", scylla_file));
+        }
+        try {
+            co_return parquet_keys::unwrap(kek, a->key);
+        } catch (const std::runtime_error& e) {
+            throw sstables::malformed_sstable_exception(e.what(), scylla_file);
+        }
+    }
+
     future<data_sink> wrap_sink(const sstables::sstable& sst, sstables::component_type type, data_sink sink) override {
         switch (type) {
         case sstables::component_type::Scylla:

@@ -35,6 +35,14 @@ public:
             return make_ready_future<std::tuple<key_ptr, opt_bytes>>(k_id);
         });
     }
+    parquet_kms_info parquet_kms(const opt_bytes& id) const override {
+        return parquet_kms_info{
+            .kms_instance_id = "scylla:kmip",
+            .kms_instance_url = _kmip_host->url(),
+            .master_key_id = id ? _kmip_host->kmip_id(*id) : sstring(),
+            .wrapped_kek = "",
+        };
+    }
     void print(std::ostream& os) const override {
         os << _name;
         if (!_kopts.key_namespace.empty()) {
