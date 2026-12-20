@@ -765,6 +765,33 @@ template <typename T>
 using fixed_column = value_column<fixed_width_values<T>, dictionary_builder<T>>;
 using byte_array_column = value_column<byte_array_values, byte_array_dictionary_builder>;
 
+// `v * 2^k`, or the largest uint64_t if that does not fit.
+static uint64_t saturating_shift(uint64_t v, uint64_t k) noexcept {
+    if (v == 0) {
+        return 0;
+    }
+    if (k >= 64 || v > (std::numeric_limits<uint64_t>::max() >> k)) {
+        return std::numeric_limits<uint64_t>::max();
+    }
+    return v << k;
+}
+
+uint64_t encrypted_row_group_target(uint64_t row_group, uint64_t row_group_size, uint64_t memory_target,
+        const encrypted_file_limits& limits) noexcept {
+    const uint64_t step = row_group / std::max<uint32_t>(limits.row_groups_per_growth_step, 1);
+    const uint64_t grown_max = limits.max_grown_row_group_size;
+    const uint64_t floor = std::min(grown_max, saturating_shift(limits.row_group_floor, step));
+    const uint64_t upper = row_group_size > grown_max
+            ? row_group_size
+            : std::max(floor, std::min(grown_max, saturating_shift(row_group_size, step)));
+    return std::max(floor, std::min(memory_target, upper));
+}
+
+uint64_t largest_row_group_target(const writer_config& cfg) noexcept {
+    const uint64_t configured = std::min(cfg.row_group_size, writer_config::max_row_group_size);
+    return cfg.encryption ? std::max(configured, cfg.encrypted_limits.max_grown_row_group_size) : configured;
+}
+
 writer::writer(sstables::file_writer& out, schema s, writer_config cfg, std::unique_ptr<writer_memory_handle> memory)
     : _out(out)
     , _schema(std::move(s))
@@ -1037,7 +1064,10 @@ bool writer::end_row() {
     cut_page_set();
     report_memory_usage();
     // A row group ends only at a page set cut, so it holds at least one page set.
-    const uint64_t target = _memory ? std::min(_memory->row_group_target(), _cfg.row_group_size) : _cfg.row_group_size;
+    const uint64_t memory_target = _memory ? _memory->row_group_target() : std::numeric_limits<uint64_t>::max();
+    const uint64_t target = _cipher
+            ? encrypted_row_group_target(_row_groups.size(), _cfg.row_group_size, memory_target, _cfg.encrypted_limits)
+            : std::min(memory_target, _cfg.row_group_size);
     if (buffered_size() >= target || _rg_rows >= _cfg.max_row_group_rows) {
         end_row_group();
     }

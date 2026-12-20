@@ -618,6 +618,16 @@ OffsetIndex block (`page_decoder.hh`). It rejects a file that breaks them.
   budget. The budget is `parquet_writer_memory_fraction` (default 0.05) of the
   shard's memory. The share is the budget divided by the number of active
   Parquet writers on the shard, and is never below the page set size.
+- With modular encryption (section 3.11), row groups grow with the file, so
+  that a large file fits in 32768 row groups. Let i be the index of the row
+  group, from 0, and k = floor(i / 2048). The target is at least the floor
+  min(64 MiB, 128 KiB × 2^k), which overrides the configured size and the
+  memory budget. The configured size grows to min(64 MiB,
+  `parquet_row_group_size_in_kb` × 2^k), and the target is the smaller of
+  that and the memory share, raised to the floor. A configured size above 64
+  MiB is kept as it is. The floor uses fixed values, because both size
+  options accept values as small as 1 KiB. Files without encryption keep the
+  configured size.
 
 The sizes are writer policies. They are cluster config options, which a table,
 its keyspace, or the cluster sets (`docs/cql/cluster-config.rst`). The reader

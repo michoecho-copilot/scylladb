@@ -1907,6 +1907,8 @@ SEASTAR_THREAD_TEST_CASE(test_encrypted_data_file) {
         sst->set_parquet_encryption(encryption);
         auto cfg = env.manager().configure_writer("test");
         small_pages(cfg);
+        // The row groups do not grow, so that the file has several of them.
+        cfg.parquet_encrypted_file_limits = make_shared<const parquet::encrypted_file_limits>(parquet::encrypted_file_limits{.row_group_floor = 0});
         sst->write_components(make_mutation_reader_from_mutations(s, env.make_reader_permit(), muts), muts.size(), s, cfg, encoding_stats{}).get();
         sst->load(s->get_sharder()).get();
         const auto& summary = sst->get_parquet_file_summary();

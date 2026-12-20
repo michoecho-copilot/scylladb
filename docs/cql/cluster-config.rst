@@ -414,7 +414,8 @@ Available options
      - ``CLUSTER``, ``KEYSPACE``, ``TABLE``
      - The largest row group of new Parquet SSTables of a table, in KiB. Range: ``1`` to
        ``1048576``. Default: ``1024``. The memory budget of the writers
-       (``parquet_writer_memory_fraction``) can make row groups smaller. See
+       (``parquet_writer_memory_fraction``) can make row groups smaller. In a large encrypted Data
+       file, row groups grow beyond it. See
        :doc:`Parquet SSTables </architecture/sstable/sstable-parquet>`.
    * - ``parquet_page_set_size_in_kb``
      - integer

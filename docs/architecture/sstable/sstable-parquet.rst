@@ -182,6 +182,9 @@ of a table:
   whole row group in memory. The ``parquet_writer_memory_fraction`` option (default ``0.05``)
   limits the memory that all writers of a shard share, so a row group can be smaller. It is set
   for a node, a rack, a datacenter, or the cluster, not for a table.
+  In a Data file with Parquet modular encryption, row groups grow as the file grows: they are at
+  least 128 KiB, and the size doubles every 2048 row groups, up to 64 MiB. So a large file fits in
+  the 32768 row groups that the encryption allows. A configured size above 64 MiB is kept.
 * ``parquet_page_set_size_in_kb`` (default ``128``): the size of a page set. A read of a single
   row reads at most about one page set of each column.
 * ``parquet_min_page_size_in_kb`` (default ``8``): the smallest page of a column.

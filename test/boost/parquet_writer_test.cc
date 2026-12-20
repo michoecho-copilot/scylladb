@@ -22,6 +22,7 @@
 #include <bit>
 #include <cmath>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <map>
 #include <random>
@@ -1097,6 +1098,8 @@ SEASTAR_THREAD_TEST_CASE(test_random_files_encrypted) {
         BOOST_TEST_MESSAGE(fmt::format("key of {} bytes, codec {}", key_length, int(c)));
         auto cfg = small_config(c);
         cfg.encryption = pq::file_encryption{.key = pq::data_key::generate(key_length)};
+        // The row groups do not grow, so that the file has many of them.
+        cfg.encrypted_limits.row_group_floor = 0;
         if (key_length == 24) {
             cfg.encryption->key_metadata = to_bytes("{\"keyMaterialType\":\"PKMT1\"}");
         }
@@ -1112,6 +1115,99 @@ SEASTAR_THREAD_TEST_CASE(test_random_files_encrypted) {
         const auto other = pq::data_key::generate(key_length);
         BOOST_REQUIRE_THROW(open_with_arrow(f.data, &other), ::parquet::ParquetException);
     }
+}
+
+// The row group target of an encrypted file grows every 2048 row groups,
+// from the configured size and from a floor, up to 64 MiB.
+SEASTAR_THREAD_TEST_CASE(test_encrypted_row_group_target) {
+    constexpr uint64_t KiB = 1 << 10;
+    constexpr uint64_t MiB = 1 << 20;
+    constexpr uint64_t no_memory_limit = std::numeric_limits<uint64_t>::max();
+    auto target = [] (uint64_t row_group, uint64_t size, uint64_t memory = no_memory_limit) {
+        return pq::encrypted_row_group_target(row_group, size, memory);
+    };
+    // The first step: the configured size, raised to the floor of 128 KiB.
+    BOOST_REQUIRE_EQUAL(target(0, 1 * MiB), 1 * MiB);
+    BOOST_REQUIRE_EQUAL(target(2047, 1 * MiB), 1 * MiB);
+    BOOST_REQUIRE_EQUAL(target(0, 64 * KiB), 128 * KiB);
+    BOOST_REQUIRE_EQUAL(target(0, 0), 128 * KiB);
+    // Each step doubles the configured size and the floor, up to 64 MiB.
+    BOOST_REQUIRE_EQUAL(target(2048, 1 * MiB), 2 * MiB);
+    BOOST_REQUIRE_EQUAL(target(2048, 0), 256 * KiB);
+    BOOST_REQUIRE_EQUAL(target(5 * 2048, 1 * MiB), 32 * MiB);
+    BOOST_REQUIRE_EQUAL(target(6 * 2048, 1 * MiB), 64 * MiB);
+    BOOST_REQUIRE_EQUAL(target(32767, 1 * MiB), 64 * MiB);
+    BOOST_REQUIRE_EQUAL(target(8 * 2048, 0), 32 * MiB);
+    BOOST_REQUIRE_EQUAL(target(9 * 2048, 0), 64 * MiB);
+    BOOST_REQUIRE_EQUAL(target(32767, 0), 64 * MiB);
+    BOOST_REQUIRE_EQUAL(target(32767, 48 * MiB), 64 * MiB);
+    // A configured size above 64 MiB is kept as it is.
+    BOOST_REQUIRE_EQUAL(target(0, 100 * MiB), 100 * MiB);
+    BOOST_REQUIRE_EQUAL(target(32767, 1 << 30), 1 << 30);
+    // The memory target lowers the target, but not below the floor.
+    BOOST_REQUIRE_EQUAL(target(0, 1 * MiB, 512 * KiB), 512 * KiB);
+    BOOST_REQUIRE_EQUAL(target(0, 1 * MiB, 0), 128 * KiB);
+    BOOST_REQUIRE_EQUAL(target(0, 100 * MiB, 1 * MiB), 1 * MiB);
+    BOOST_REQUIRE_EQUAL(target(4 * 2048, 1 * MiB, 0), 2 * MiB);
+    BOOST_REQUIRE_EQUAL(target(4 * 2048, 1 * MiB, 4 * MiB), 4 * MiB);
+    BOOST_REQUIRE_EQUAL(target(4 * 2048, 1 * MiB, 100 * MiB), 16 * MiB);
+    // The capacity of 32768 row groups: 2048 row groups of each step.
+    auto capacity = [&] (uint64_t size) {
+        uint64_t sum = 0;
+        for (uint64_t i = 0; i < 32768; ++i) {
+            sum += target(i, size);
+        }
+        return sum;
+    };
+    // About 1.37 TiB with row groups of 1 MiB, and 1.0 TiB with the floor alone.
+    BOOST_REQUIRE_EQUAL(capacity(1 * MiB), 2048 * (1 + 2 + 4 + 8 + 16 + 32 + 10 * 64) * MiB);
+    BOOST_REQUIRE_EQUAL(capacity(0), 2048 * (1023 + 6 * 512) * 128 * KiB);
+    // Lower limits, for tests.
+    const pq::encrypted_file_limits limits{.row_group_floor = 1 * KiB, .max_grown_row_group_size = 8 * KiB, .row_groups_per_growth_step = 2};
+    BOOST_REQUIRE_EQUAL(pq::encrypted_row_group_target(5, 0, no_memory_limit, limits), 4 * KiB);
+    BOOST_REQUIRE_EQUAL(pq::encrypted_row_group_target(1000, 0, no_memory_limit, limits), 8 * KiB);
+    BOOST_REQUIRE_EQUAL(pq::encrypted_row_group_target(1000, 1, no_memory_limit, limits), 8 * KiB);
+    BOOST_REQUIRE_EQUAL(pq::encrypted_row_group_target(3, 3 * KiB, no_memory_limit, limits), 6 * KiB);
+}
+
+// The writer applies the growth to the buffered size of an encrypted file,
+// and ends each row group at the first page set cut at which it reaches
+// its target. A file without encryption keeps the configured size.
+SEASTAR_THREAD_TEST_CASE(test_encrypted_row_groups_grow) {
+    constexpr uint64_t KiB = 1 << 10;
+    pq::schema s;
+    const auto c = s.add_column(pq::schema::root, "v", repetition_type::required, physical_type::int64);
+    // Random values, which no encoding makes smaller.
+    model m(std::move(s));
+    std::mt19937_64 rng(71);
+    for (int row = 0; row < 64000; ++row) {
+        m.add_row();
+        m.add(c, entry{.value = bytes_of_value(int64_t(rng()))});
+    }
+    auto cfg = small_config();
+    cfg.row_group_size = 4 * KiB;
+    cfg.page_set_size = 1 * KiB;
+    cfg.min_page_size = 0;
+    cfg.encrypted_limits = {.row_group_floor = 0, .max_grown_row_group_size = 32 * KiB, .row_groups_per_growth_step = 4};
+    // A page set takes about 1 KiB in the file.
+    auto check = [&] (const written_file& f, std::function<uint64_t (size_t)> target) {
+        const auto md = parse_footer(f);
+        BOOST_REQUIRE_GT(md.row_groups.size(), 20);
+        for (size_t i = 0; i + 1 < md.row_groups.size(); ++i) {
+            const uint64_t size = md.row_groups[i].total_compressed_size.value();
+            BOOST_REQUIRE_GE(size, target(i));
+            BOOST_REQUIRE_LT(size, target(i) + 2 * KiB);
+        }
+    };
+    check(write_model(m, cfg), [&] (size_t) { return 4 * KiB; });
+    cfg.encryption = pq::file_encryption{.key = pq::data_key::generate(16)};
+    const auto encrypted = write_model(m, cfg);
+    check_with_arrow(encrypted, m);
+    check(encrypted, [&] (size_t i) { return std::min<uint64_t>(32 * KiB, (4 * KiB) << (i / 4)); });
+    // The floor overrides the memory handle.
+    cfg.encrypted_limits.row_group_floor = 2 * KiB;
+    check(write_model(m, cfg, {}, [] (pq::writer&, size_t) {}, std::make_unique<pq::fixed_writer_memory_handle>(0)),
+            [&] (size_t i) { return std::min<uint64_t>(32 * KiB, (2 * KiB) << (i / 4)); });
 }
 
 // The writer fails cleanly where modular encryption runs out of ordinals.
