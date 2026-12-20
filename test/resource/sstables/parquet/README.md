@@ -34,7 +34,8 @@ Then copy each file of `<tmp>` to the directory of the same path under
 `test_golden_sstables` in `test/boost/parquet_sstable_reader_test.cc` reads
 these sstables and compares them with content that the test builds. Each
 case covers a part of the format: a compression codec, many row groups with
-late chunks, or a dictionary fallback. The test describes the cases.
+late chunks, a dictionary fallback, or modular encryption with a fixed test
+key. The test describes the cases.
 
 To write them with the current writer:
 
