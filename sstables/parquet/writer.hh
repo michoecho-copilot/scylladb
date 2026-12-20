@@ -124,6 +124,16 @@
 // - A page holds whole values, so a large value makes a large page. A page
 //   above writer_config::max_data_page_size (at most 2016 MiB) of levels
 //   and values fails the write with data_page_too_large.
+//
+// Row groups of an encrypted file grow with the file, so that a large file
+// fits in the 32768 row groups that modular encryption allows. Row group i
+// (counting from 0) is in growth step k = floor(i / 2048). Its target is at
+// least min(64 MiB, 128 KiB * 2^k), whatever the configured size and the
+// memory handle say, and at most max(that, min(64 MiB, row_group_size *
+// 2^k)). A configured size above 64 MiB is kept as it is. The sizes are
+// buffered sizes (buffered_size()), as without encryption. See
+// encrypted_row_group_target(). A file without encryption keeps the
+// configured size.
 
 #include <cstdint>
 #include <limits>
@@ -177,6 +187,18 @@ public:
     using std::runtime_error::runtime_error;
 };
 
+/// The limits of a file with modular encryption, and the growth of its row
+/// groups that keeps a large file within them (see the top of this file).
+/// The defaults are the real values. Tests set lower ones, so that a small
+/// file reaches them.
+struct encrypted_file_limits {
+    /// Row group growth: the floor of the target in the first growth step,
+    /// the largest grown target, and the row groups per growth step.
+    uint64_t row_group_floor = 128 << 10;
+    uint64_t max_grown_row_group_size = 64 << 20;
+    uint32_t row_groups_per_growth_step = 2048;
+};
+
 /// The tunables of the writer. These are writer policies, not format
 /// invariants, and the reader handles any values.
 struct writer_config {
@@ -188,7 +210,8 @@ struct writer_config {
     static constexpr uint64_t max_dictionary_page_limit = 1 << 20;
 
     /// The largest row group, in bytes of buffered data (see writer::buffered_size()).
-    /// The memory handle may ask for less.
+    /// The memory handle may ask for less. Row groups of an encrypted
+    /// file grow beyond it (see the top of this file).
     uint64_t row_group_size = 1 << 20;
     /// A page set is cut at the first row boundary after this many bytes of
     /// raw size (see writer::raw_size()) have been appended since the last cut.
@@ -231,13 +254,27 @@ struct writer_config {
     /// file and encryption.hh). The writer then keeps whole units, whatever
     /// whole_units says.
     std::optional<file_encryption> encryption;
+    /// Applies with encryption only.
+    encrypted_file_limits encrypted_limits;
 };
+
+/// The row group target of row group `row_group` (counting from 0) of an
+/// encrypted file, with `row_group_size` configured, and `memory_target`
+/// from the memory handle. See the top of this file.
+uint64_t encrypted_row_group_target(uint64_t row_group, uint64_t row_group_size, uint64_t memory_target,
+        const encrypted_file_limits& limits = {}) noexcept;
+
+/// The largest row group target that a writer with `cfg` uses. A memory
+/// handle must not cap the target below it.
+uint64_t largest_row_group_target(const writer_config& cfg) noexcept;
 
 /// The writer's link to the per-shard writer memory budget. The writer holds
 /// it for its lifetime, and asks it for its row group target each time it
 /// checks whether to end a row group, which is at each page set cut. The
-/// writer caps the target at row_group_size. A row group ends only at a page
-/// set cut, so it holds at least one page set whatever the target.
+/// writer caps the target at row_group_size, or in an encrypted file, at the
+/// grown size, and raises it to the floor (see the top of this file). A row
+/// group ends only at a page set cut, so it holds at least one page set
+/// whatever the target.
 class writer_memory_handle {
 public:
     virtual ~writer_memory_handle() = default;

@@ -249,8 +249,11 @@ public:
         if (const auto* encryption = sst.get_parquet_encryption()) {
             wc.encryption = *encryption;
         }
+        if (_cfg.parquet_encrypted_file_limits) {
+            wc.encrypted_limits = *_cfg.parquet_encrypted_file_limits;
+        }
         _mapping.emplace(s, _header, *_data_writer, wc,
-                _sst.manager().register_parquet_writer(wc.page_set_size, wc.row_group_size),
+                _sst.manager().register_parquet_writer(wc.page_set_size, largest_row_group_target(wc)),
                 _cfg.parquet_random_row_defaults_seed ? make_random_row_defaults_policy(*_cfg.parquet_random_row_defaults_seed) : nullptr);
     }
 

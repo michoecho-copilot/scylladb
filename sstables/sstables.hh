@@ -92,6 +92,7 @@ class writer;
 namespace parquet {
 class sstable_read_state;
 struct file_encryption;
+struct encrypted_file_limits;
 }
 
 namespace fs = std::filesystem;
@@ -152,6 +153,9 @@ struct sstable_writer_config {
     // For tests: the Parquet writer picks the defaults of each row at random,
     // with this seed. See make_random_row_defaults_policy().
     std::optional<uint64_t> parquet_random_row_defaults_seed;
+    // For tests: lower limits of a Parquet Data file with modular encryption,
+    // so that a small file reaches them. See parquet::encrypted_file_limits.
+    seastar::shared_ptr<const parquet::encrypted_file_limits> parquet_encrypted_file_limits;
 
 private:
     explicit sstable_writer_config() {}

@@ -3435,8 +3435,10 @@ model encryption_model() {
     return r;
 }
 
+// The row groups do not grow, so that small files have many of them.
 pq::writer_config with_encryption(pq::writer_config cfg, size_t key_length) {
     cfg.encryption = pq::file_encryption{.key = pq::data_key::generate(key_length)};
+    cfg.encrypted_limits.row_group_floor = 0;
     return cfg;
 }
 

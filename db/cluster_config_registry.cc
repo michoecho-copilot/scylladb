@@ -283,7 +283,10 @@ constexpr std::array registry_options = {
         .name = option_name::parquet_row_group_size_in_kb,
         .description = "The largest row group of a new sstable of a table whose Data file is a Parquet file, in KiB of buffered data. "
                 "The writer buffers a whole row group in memory, so the memory budget of the writers may make row groups smaller "
-                "(see parquet_writer_memory_fraction). It affects only sstables written after the change",
+                "(see parquet_writer_memory_fraction). "
+                "In a Data file with Parquet modular encryption, row groups grow as the file grows, to at most 64 MiB, "
+                "so that a large file fits in the 32768 row groups that the encryption allows. "
+                "It affects only sstables written after the change",
         .scopes = table_oriented_scopes,
         .default_value = int64_t(1024),
         .valid_range = integer_range{.min = 1, .max = 1024 * 1024},
