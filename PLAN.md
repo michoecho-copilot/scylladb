@@ -681,7 +681,7 @@ Each layer is tested at its own interface, against an oracle that shares no code
   The first release freezes the format, so they are in the series.
   - The resource tests read a `mu_parquet` copy of each `mu` resource sstable that Parquet can store, with their hand-written assertions.
     They also read the `mu` sstable rewritten by the current writer, with tiny row groups and page sets.
-  - `test_golden_sstables` reads a small set that covers each codec, late chunks, and a dictionary fallback.
+  - `test_golden_sstables` reads a small set that covers each codec, late chunks, a dictionary fallback, and modular encryption with a fixed key.
     Its content is built in the test.
   - An intended format change must regenerate them, as `test/resource/sstables/parquet/README.md` describes.
 

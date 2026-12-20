@@ -3430,7 +3430,8 @@ namespace {
 // guard the reading of Data files that are already on disk, so a change of
 // the writer and the reader that still passes every round trip cannot stop
 // them from opening. Each case covers a part of the format: a compression
-// codec, many row groups with late chunks, or a dictionary fallback.
+// codec, many row groups with late chunks, a dictionary fallback, or
+// modular encryption.
 //
 // The test reads them by default. With the environment variable
 // SCYLLA_TEST_PARQUET_GOLDEN_OUTPUT_DIR set, it writes them to that
@@ -3453,6 +3454,8 @@ struct golden_case {
     // small_row_groups, and the writer must fall back more often than for
     // small_row_groups.
     bool dictionary_fallback = false;
+    // Modular encryption with golden_encryption().
+    bool encrypted = false;
 };
 
 const tweak_config golden_small_row_groups = [] (sstable_writer_config& cfg) {
@@ -3485,7 +3488,28 @@ const std::vector<golden_case> golden_cases = {
         .many_row_groups = true,
         .dictionary_fallback = true,
     },
+    {
+        .name = "modular_encryption",
+        .algorithm = compression_parameters::algorithm::lz4,
+        .codec = parquet::compression_codec::lz4_raw,
+        .tweak = [] (sstable_writer_config& cfg) {
+            golden_small_row_groups(cfg);
+            // The row groups do not grow, so that the file has several of them.
+            cfg.parquet_encrypted_file_limits = make_shared<const parquet::encrypted_file_limits>(parquet::encrypted_file_limits{.row_group_floor = 0});
+        },
+        .many_row_groups = true,
+        .encrypted = true,
+    },
 };
+
+// A fixed test key, so that the golden sstable with modular encryption opens.
+parquet::file_encryption golden_encryption() {
+    bytes key(bytes::initialized_later(), 32);
+    for (size_t i = 0; i < key.size(); ++i) {
+        key[i] = i;
+    }
+    return parquet::file_encryption{.key = parquet::data_key(key), .key_metadata = to_bytes("golden test key")};
+}
 
 schema_ptr golden_table(compression_parameters::algorithm algorithm) {
     auto ut = user_type_impl::get_instance("ks", to_bytes("ut"), {to_bytes("a"), to_bytes("b")}, {int32_type, utf8_type}, true);
@@ -3641,6 +3665,9 @@ uint64_t write_golden_sstable(test_env& env, const golden_case& c, const sstring
     const auto muts = golden_mutations(s);
     const auto before = parquet::local_shard_stats;
     auto sst = env.make_sstable(s, dir, generation_type(1), mu_parquet);
+    if (c.encrypted) {
+        sst->set_parquet_encryption(golden_encryption());
+    }
     auto cfg = env.manager().configure_writer("test");
     if (c.tweak) {
         c.tweak(cfg);
@@ -3659,10 +3686,21 @@ void check_golden_sstable(test_env& env, const golden_case& c, const sstring& di
     testlog.info("checking the golden sstable {}", c.name);
     auto s = golden_table(c.algorithm);
     const auto muts = golden_mutations(s);
-    auto sst = env.make_sstable(s, dir, generation_type(1), mu_parquet);
-    sst->load(s->get_sharder()).get();
+    auto open = [&] (std::optional<parquet::file_encryption> encryption) {
+        auto sst = env.make_sstable(s, dir, generation_type(1), mu_parquet);
+        if (encryption) {
+            sst->set_parquet_encryption(std::move(*encryption));
+        }
+        sst->load(s->get_sharder()).get();
+        return sst;
+    };
+    if (c.encrypted) {
+        BOOST_REQUIRE_THROW(open(std::nullopt), parquet::encryption_key_error);
+    }
+    auto sst = open(c.encrypted ? std::optional(golden_encryption()) : std::nullopt);
 
     const auto& summary = sst->get_parquet_file_summary();
+    BOOST_REQUIRE_EQUAL(bool(summary.cipher()), c.encrypted);
     BOOST_REQUIRE_EQUAL(summary.rows() > 0, true);
     BOOST_REQUIRE_EQUAL(summary.row_groups() > 1, c.many_row_groups);
     bool late = false;
