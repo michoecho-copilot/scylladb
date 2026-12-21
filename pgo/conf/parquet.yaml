@@ -1,0 +1,94 @@
+# Copyright (C) 2026-present ScyllaDB
+#
+# SPDX-License-Identifier: LicenseRef-ScyllaDB-Source-Available-1.1
+#
+
+#
+# A cassandra-stress profile for the Parquet training workload of pgo/pgo.py.
+#
+# The table stores its sstables with a Parquet Data file. Its columns cover
+# the physical types of the Parquet writer (BOOLEAN, INT32, INT64, FLOAT,
+# DOUBLE, BYTE_ARRAY, FIXED_LEN_BYTE_ARRAY). Their populations differ, so that
+# the writer chooses each of its encodings: a few distinct values make
+# dictionary pages, and many distinct values make plain and delta pages.
+#
+
+keyspace: parquet_ks
+
+keyspace_definition: |
+  CREATE KEYSPACE parquet_ks WITH replication = {'class': 'NetworkTopologyStrategy', 'replication_factor': 1};
+
+table: events
+
+# The table keeps the default compression, LZ4WithDictsCompressor, which gives
+# Parquet pages compressed by LZ4.
+table_definition: |
+  CREATE TABLE events (
+        source text,
+        bucket int,
+        ts timestamp,
+        seq bigint,
+        kind text,
+        flag boolean,
+        cnt int,
+        total bigint,
+        ratio float,
+        amount double,
+        day date,
+        ref uuid,
+        note text,
+        payload blob,
+        PRIMARY KEY ((source), bucket, ts)
+  ) WITH sstable_data_format = 'parquet';
+
+# See pgo/conf/clustering.yaml for the syntax of the distributions.
+# There are about 75 rows per partition. cassandra-stress derives the values
+# of the regular columns of a row from its last clustering column, so that
+# column has to take many values for the rows of a partition to differ.
+columnspec:
+  - name: source
+    size: uniform(8..16)
+    population: seq(1..200k)
+  - name: bucket
+    cluster: uniform(1..4)
+  - name: ts
+    cluster: uniform(20..40)
+  - name: kind
+    size: uniform(4..10)
+    population: uniform(1..16)
+  - name: cnt
+    population: uniform(1..1000)
+  - name: day
+    population: uniform(1..365)
+  - name: note
+    size: uniform(10..100)
+    population: uniform(1..200)
+  - name: payload
+    size: uniform(100..600)
+
+insert:
+  partitions: uniform(1..10)
+  batchtype: UNLOGGED
+  select: uniform(1..10)/10
+
+queries:
+  # One row by its full primary key.
+  row1:
+    cql: select * from events where source = ? and bucket = ? and ts = ?
+    fields: samerow
+  # A clustering range of one partition.
+  slice1:
+    cql: select * from events where source = ? and bucket = ? and ts >= ? LIMIT 20
+    fields: multirow
+  # A whole partition.
+  partition1:
+    cql: select * from events where source = ?
+    fields: samerow
+  # Row tombstones.
+  delete1:
+    cql: delete from events where source = ? and bucket = ? and ts = ?
+    fields: samerow
+  # Cells with a TTL, which add expiring cell metadata to the Parquet file.
+  ttl1:
+    cql: insert into events (source, bucket, ts, seq, kind, flag, cnt, total, ratio, amount, day, ref, note, payload) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) USING TTL 864000
+    fields: samerow

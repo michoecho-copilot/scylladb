@@ -738,6 +738,33 @@ async def train_clustering(executable: PathLike, workdir: PathLike) -> None:
 trainers["clustering"] = ("clustering_dataset", train_clustering)
 populators["clustering_dataset"] = populate_clustering
 
+# PARQUET ==================================================
+#
+# The table of ./conf/parquet.yaml writes sstables whose Data file is a Parquet
+# file. The other workloads write only native sstables, so without this one the
+# profile has no counts for the Parquet writer and reader, and the compiler
+# treats them as cold code.
+#
+# Memtable flushes and compactions run the writer, and compactions run the full
+# scan reader. The queries read single rows, clustering ranges and whole
+# partitions, which seek in the Data file through the index. The deletes and the
+# writes with a TTL add the metadata leaves of tombstones and expiring cells.
+
+PARQUET_PARTITIONS = 200000
+
+async def populate_parquet(executable: PathLike, workdir: PathLike) -> None:
+    async with with_cs_populate(executable=executable, workdir=workdir) as server:
+        await cs(cmd=["user", "profile=./conf/parquet.yaml", "ops(insert=1)"], n=100000,
+                 pop=f"seq=1..{PARQUET_PARTITIONS}", cl="local_quorum", node=server)
+
+async def train_parquet(executable: PathLike, workdir: PathLike) -> None:
+    async with with_cs_train(executable=executable, workdir=workdir) as server:
+        await cs(cmd=["user", "profile=./conf/parquet.yaml", "ops(insert=10,row1=4,slice1=2,partition1=1,delete1=1,ttl1=1)"], n=500000,
+                 pop=f"dist=UNIFORM(1..{PARQUET_PARTITIONS})", cl="local_quorum", node=server)
+
+trainers["parquet"] = ("parquet_dataset", train_parquet)
+populators["parquet_dataset"] = populate_parquet
+
 # DECOMMISSION ==================================================
 
 async def populate_decommission(executable: PathLike, workdir: PathLike) -> None:
