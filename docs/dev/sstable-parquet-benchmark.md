@@ -26,7 +26,8 @@ Terms used throughout:
 
 The results were measured with a release build without profile-guided
 optimization, of the commit "test: add golden Parquet sstables", the last commit of the series that adds Parquet
-sstables. Section 2 describes the setup.
+sstables. Section 2 describes the setup. Section 6.9 compares builds with
+profile-guided optimization.
 
 ## 1. Summary
 
@@ -81,7 +82,7 @@ The data supports these conclusions:
 | Item | Value |
 |---|---|
 | Commit | "test: add golden Parquet sstables" (branch `parquet`). The tool and the scripts are those of that commit. |
-| Build | `build/release/scylla`, release mode: `-O3` and ThinLTO, without profile-guided optimization (`configure.py --use-profile ""`, section 7). |
+| Build | `build/release/scylla`, release mode: `-O3` and ThinLTO, without profile-guided optimization (`configure.py --use-profile ""`, section 6.9). |
 | CPU | Intel Core i9-14900K: 24 cores (8 performance cores with two threads each, 16 efficiency cores), 32 threads, up to 6.0 GHz, 36 MiB L3 cache. The container saw 30 of the 32 threads. Seastar pins the reactor thread to one CPU. Whether it was a performance or an efficiency core was not recorded. |
 | Memory | 64 GiB (65,535,584 kB). |
 | Storage | NVMe SSD, Kingston SKC3000D2048G, behind LUKS encryption (dm-crypt). |
@@ -991,17 +992,120 @@ The effects:
   ratio is 2.7 on isd_lite and 6.7 on ghcn_daily. The ratio is lower
   because `mt` costs more, not because Parquet costs less.
 
+### 6.9 Profile-guided optimization
+
+A default release build uses profile-guided optimization (PGO), with the
+profile in `pgo/profiles`. The profile records how often each branch runs
+in the training workloads of `pgo/pgo.py`. The compiler optimizes the code
+that the training runs often, and treats the code that it never runs as
+cold.
+
+Before the commit "pgo: add a Parquet sstable workload", no training
+workload wrote Parquet sstables. So the profile had no counts for any
+function of the Parquet code. That commit adds a workload on a table with
+`sstable_data_format = 'parquet'`. This section compares three builds:
+
+| Build | Profile |
+|---|---|
+| No PGO | None (`configure.py --use-profile ""`). Sections 1 to 6.8 use such a build. |
+| Old profile | The x86_64 profile in `pgo/profiles` before that commit. It has no Parquet function. |
+| New profile | Trained with the Parquet workload, as `scripts/refresh-pgo-profiles.sh` does (`configure.py --pgo --cspgo --use-profile=`). 1,146 of its 1,761 Parquet functions ran in the training. |
+
+All three builds compile the same code: the tree of the commit "pgo: add a
+Parquet sstable workload". The machine and the method are those of
+sections 2 and 3. `run_all.sh` ran in two rounds on 2026-12-21, from
+15:24 to 16:50. The first round took the builds in the order new profile,
+no PGO, old profile, and the second round in the reverse order. Each round
+gives a median of three runs, and each value below is the mean of the two
+medians. Between the two rounds, a ratio differs by 0.9% in the median
+case. The largest difference is 14%, in the partition benchmark of
+isd_lite with the new profile, and the next largest is 7%. Every run
+passed the validation of section 3. These runs are separate from those of
+sections 1 to 5, so the "No PGO" columns differ from section 1 by the
+variation between runs (section 7).
+
+Ratios of CPU, `mu_parquet_zstd` / `mt_zstd_dict`, the lowest and the
+highest over the datasets:
+
+| Benchmark | No PGO | Old profile | New profile |
+|---|---|---|---|
+| Write, net | 0.67 to 1.23 | 0.68 to 1.54 | 0.66 to 1.30 |
+| Full scan | 0.59 to 1.00 | 0.60 to 1.05 | 0.57 to 0.96 |
+| Partition | 0.81 to 13.03 | 0.88 to 13.16 | 0.77 to 12.49 |
+| Slice | 1.88 to 13.01 | 2.14 to 13.47 | 1.98 to 12.65 |
+| Row | 2.67 to 22.91 | 2.82 to 23.67 | 2.70 to 22.13 |
+
+CPU with a profile divided by CPU without PGO, the lowest and the highest
+over the datasets:
+
+| Benchmark | `mt_zstd_dict`, old profile | `mt_zstd_dict`, new profile | `mu_parquet_zstd`, old profile | `mu_parquet_zstd`, new profile |
+|---|---|---|---|---|
+| Write, net | 0.83 to 0.98 | 0.78 to 0.97 | 0.90 to 1.13 | 0.75 to 0.96 |
+| Full scan | 0.83 to 0.95 | 0.83 to 0.96 | 0.88 to 1.05 | 0.79 to 0.97 |
+| Partition | 0.80 to 0.99 | 0.80 to 1.04 | 0.91 to 1.04 | 0.82 to 1.04 |
+| Slice | 0.86 to 0.97 | 0.85 to 1.02 | 0.95 to 1.03 | 0.89 to 1.07 |
+| Row | 0.89 to 0.98 | 0.90 to 1.00 | 0.96 to 1.04 | 0.91 to 1.08 |
+
+Ratios of CPU for each dataset, writes and full scans:
+
+| Dataset | Write, net, no PGO | Write, net, old | Write, net, new | Full scan, no PGO | Full scan, old | Full scan, new |
+|---|---|---|---|---|---|---|
+| drive_stats | 1.13 | 1.05 | 0.99 | 0.84 | 0.94 | 0.87 |
+| ghcn_daily | 1.04 | 1.20 | 1.10 | 0.90 | 0.96 | 0.84 |
+| fhvhv_trips | 1.23 | 1.54 | 1.30 | 0.74 | 0.87 | 0.74 |
+| github_events | 0.67 | 0.68 | 0.66 | 0.59 | 0.60 | 0.57 |
+| reviews | 0.80 | 0.88 | 0.80 | 0.77 | 0.80 | 0.72 |
+| trades | 1.08 | 1.28 | 0.95 | 0.81 | 0.86 | 0.75 |
+| pageviews | 0.90 | 0.96 | 0.92 | 1.00 | 1.05 | 0.96 |
+| price_paid | 1.16 | 1.35 | 1.21 | 0.84 | 0.96 | 0.80 |
+| isd_lite | 1.06 | 1.28 | 1.03 | 0.81 | 0.83 | 0.76 |
+
+Ratios of CPU for each dataset, whole partitions and single rows:
+
+| Dataset | Partition, no PGO | Partition, old | Partition, new | Row, no PGO | Row, old | Row, new |
+|---|---|---|---|---|---|---|
+| drive_stats | 1.07 | 1.19 | 1.09 | 22.91 | 23.67 | 22.13 |
+| ghcn_daily | 4.39 | 4.96 | 4.67 | 6.73 | 7.54 | 6.93 |
+| fhvhv_trips | 0.81 | 0.99 | 0.84 | 4.52 | 4.59 | 4.44 |
+| github_events | 6.29 | 6.73 | 6.48 | 5.57 | 5.71 | 5.65 |
+| reviews | 6.84 | 7.18 | 7.00 | 4.15 | 4.29 | 4.17 |
+| trades | 0.81 | 0.88 | 0.77 | 2.99 | 3.29 | 3.02 |
+| pageviews | 6.13 | 6.76 | 6.67 | 6.10 | 6.69 | 6.64 |
+| price_paid | 13.03 | 13.16 | 12.49 | 12.98 | 13.48 | 13.44 |
+| isd_lite | 0.86 | 0.90 | 0.79 | 2.67 | 2.82 | 2.70 |
+
+The effects:
+
+- **The old profile favours `mt`.** It lowers the CPU of `mt_zstd_dict` by
+  2% to 20% in every benchmark. It changes the CPU of `mu_parquet_zstd` by
+  -12% to +13%. So it raises the ratio of every benchmark of every dataset,
+  except the write of drive_stats. Write ratios rise by up to 25%
+  (fhvhv_trips: 1.23 to 1.54), full scan ratios by 3% to 16%, and point
+  query ratios by 1% to 21%.
+- **The new profile speeds up Parquet.** Against no PGO, it lowers the CPU
+  of a Parquet write by 4% to 25%, and of a full scan by 3% to 21%. `mt`
+  gains about as much as with the old profile. No ratio of any dataset is
+  higher than with the old profile. Write ratios are 3% to 26% lower, full
+  scan ratios 6% to 16% lower, and point query ratios up to 14% lower.
+- **Against no PGO, the ratios of the new profile differ by -13% to +9%.**
+  The write ratio is lower or equal on five datasets, and the full scan
+  ratio on eight. Point query ratios are higher on most datasets, by up to
+  9%: the profile speeds up the point queries of `mt` by up to 20%, and
+  those of Parquet by up to 18%, but slows the Parquet point queries of
+  pageviews by 4% to 8%. The cause was not investigated.
+
+With the new profile, the conclusions of section 1 hold, with the ranges
+of the first table above. Until the profiles in `pgo/profiles` are
+regenerated with the Parquet workload, a default release build favours
+`mt` as the old profile does.
+
 ## 7. Limitations
 
-- **No PGO.** A default release build uses profile-guided optimization,
-  with the profile in `pgo/profiles`. That profile was recorded before
-  Parquet sstables existed. It covers the `mt` reader and writer, and no
-  function of the Parquet code. So the benchmark uses a release build
+- **No PGO in the main results.** Sections 1 to 6.8 use a release build
   without PGO, which compiles both formats alike. A default release build
-  favours `mt`: in a run with the default profile, a Parquet write cost
-  0.68 to 1.58 of `mt` instead of 0.67 to 1.25, and the ratios of reads
-  differed by at most 14%. This bias stays until the training workloads of
-  the profile include Parquet tables.
+  uses the profile in `pgo/profiles`. Section 6.9 measures profiles trained
+  with and without a Parquet workload, on x86_64 only. The aarch64 profile
+  was not measured.
 - **Variation between runs.** Seastar ran the reactor on CPU 2, a
   performance core, in every run. Its sibling hyperthread, CPU 3, was not
   reserved, and the load from outside the container was not recorded.
@@ -1078,6 +1182,22 @@ datasets about 3.5 GB and the results about 1.5 GB.
 
         ./configure.py --mode=release --use-profile ""
         ninja build/release/scylla
+
+   For section 6.9, build two more binaries, each in its own build
+   directory. The first uses a profile without Parquet training, from a
+   commit before "pgo: add a Parquet sstable workload". The second trains a
+   new profile with the workloads of `pgo/pgo.py`. On the machine of
+   section 2, that build took 70 minutes, training included.
+
+        git show <commit>:pgo/profiles/x86_64/profile.profdata.xz | xz -d > $PROFILE
+        ./configure.py --mode=release --use-profile $PROFILE --build-dir build/pgo-old --out=build/pgo-old.ninja
+        ninja -f build/pgo-old.ninja build/pgo-old/release/scylla
+        ./configure.py --mode=release --pgo --cspgo --use-profile= --build-dir build/pgo-new --out=build/pgo-new.ninja
+        ninja -f build/pgo-new.ninja build/pgo-new/release/scylla
+
+   `PROFILE` is a file path of your choice. Pass `--out` with an equals
+   sign: `configure.py` leaves only that form out of the command that
+   regenerates the build file.
 
 3. Run every dataset, one after the other. The scripts use
    `build/dev/scylla` unless `SCYLLA` names another binary. In release
