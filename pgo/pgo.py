@@ -89,11 +89,15 @@ def configure_cpusets():
     Let's try to schedule Scylla nodes on separate cpusets, and the load generators on yet
     different cpuset, to speed up the training and/or allow for reasonable tests.
     """
-    num_cpus = os.cpu_count()
+    # A container or a cgroup may let the process run on only some of the CPUs,
+    # and Seastar refuses a --cpuset with a CPU outside of them.
+    cpus = sorted(os.sched_getaffinity(0))
+    num_cpus = len(cpus)
     if num_cpus >= 12:
         config_logger.info(f"{num_cpus} (>=12) CPUs available")
-        NODE_CPUSETS.set([f"0,{num_cpus//2}", f"1,{1+num_cpus//2}", f"2,{2+num_cpus//2}"])
-        CS_CPUSET.set(f"3-{num_cpus//2-1},{3+num_cpus//2}-{num_cpus-1}")
+        half = num_cpus // 2
+        NODE_CPUSETS.set([f"{cpus[i]},{cpus[half + i]}" for i in range(3)])
+        CS_CPUSET.set(",".join(str(c) for c in cpus[3:half] + cpus[half + 3:]))
     else:
         config_logger.info(f"{num_cpus} (<12) CPUs available")
         config_logger.warning(f"Due to a small number of available CPUs, the training will be run in overprovisioned mode: load generators and Scylla nodes will share cores. This will make the training much slower. This slowness could also result in an inaccurate (unrealistic) profile.")
