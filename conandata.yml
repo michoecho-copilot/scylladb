@@ -59,7 +59,7 @@ requirements:
     options:
       shared: true
   # Arrow C++ is the reference Parquet implementation in tests. The tests
-  # use every Parquet codec.
+  # use every Parquet codec and modular encryption.
   - name: arrow
     version: "23.0.1"
     library: parquet
@@ -70,6 +70,10 @@ requirements:
       # replace the versions that Scylla is built with.
       shared: true
       parquet: true
+      encryption: true
+      with_openssl: true
+      # Parquet's encryption code needs Arrow's JSON writer.
+      with_json: true
       with_zstd: true
       with_snappy: true
       with_lz4: true
@@ -77,8 +81,8 @@ requirements:
       # Arrow 23 requires C++20.
       compiler.cppstd: gnu20
     conf:
-      # Hide the embedded dependencies. Otherwise libparquet.so exports them,
-      # and they clash with the libraries that Scylla links.
+      # Hide the embedded dependencies. Otherwise libparquet.so exports its
+      # own OpenSSL, which clashes with the OpenSSL that Scylla links.
       tools.build:sharedlinkflags: ["-Wl,--exclude-libs,ALL"]
       # Make the flag above part of the package ID, so that a binary built
       # without it is never used.
